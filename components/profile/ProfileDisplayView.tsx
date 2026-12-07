@@ -156,7 +156,7 @@ export function ProfileDisplayView() {
           linkedin: profile.linkedin,
           xHandle: profile.xHandle,
           portfolio: profile.portfolio,
-          avatarPreview: profile.avatarUrl,
+          avatarPreview: profile.avatarUrl || undefined,
           selectedCategories: profile.categories
             .map((category) => normalizeCategory(category))
             .filter((value): value is string => Boolean(value)),
@@ -171,7 +171,7 @@ export function ProfileDisplayView() {
             ...currentUser,
             name: profile.fullName || currentUser.name,
             username: profile.username || currentUser.username || null,
-            avatarUrl: profile.avatarUrl ?? currentUser.avatarUrl ?? null,
+            avatarUrl: profile.avatarUrl || currentUser.avatarUrl || null,
           });
         }
       } catch (error) {

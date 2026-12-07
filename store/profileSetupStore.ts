@@ -113,9 +113,7 @@ export const useProfileSetupStore = create<ProfileSetupState>()(
           xHandle: profile.xHandle?.trim() || state.xHandle,
           portfolio: profile.portfolio?.trim() || state.portfolio,
           avatarPreview:
-            profile.avatarPreview === undefined
-              ? state.avatarPreview
-              : profile.avatarPreview,
+            profile.avatarPreview?.trim() || state.avatarPreview,
           selectedCategories:
             profile.selectedCategories ?? state.selectedCategories,
           selectedSkills: profile.selectedSkills ?? state.selectedSkills,

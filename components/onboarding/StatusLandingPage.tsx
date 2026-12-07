@@ -4,6 +4,9 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
 import { LogoIcon, EyeIcon } from "@/utils/icons";
+import { fetchStatusFeed, type ApiStatusRecord } from "@/utils/scuibStatusApi";
+import { DEFAULT_GROUP_ACCENT_CHOICES } from "@/utils/scuibApi";
+import { StatusCommentSheet } from "@/components/dashboard/status/StatusCommentSheet";
 import {
   Users,
   MessageCircle,
@@ -13,97 +16,154 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  ExternalLink,
+  FileText,
   Heart,
   Send,
   X,
 } from "lucide-react";
 
-// ─── Mock data ───────────────────────────────────────────────────────────────
+// ─── Status item & fallback mock data ─────────────────────────────────────────
 
-type MockStatus = {
+type LandingStatus = {
   id: string;
   name: string;
   avatarColor: string;
   avatarInitials: string;
+  avatarUrl?: string | null;
+  type: "image" | "video" | "file" | "text";
   imageUrl: string;
   caption: string;
+  backgroundColor?: string | null;
   views: number;
   time: string;
   hasUnseen: boolean;
+  isLive: boolean;
 };
 
-const MOCK_STATUSES: MockStatus[] = [
+const AVATAR_PALETTE = ["#2D6A4F", "#ED7E1C", "#4F3422", "#736B66", "#926247", "#2B6BED"];
+
+function formatLandingRelativeTime(isoString: string | null): string {
+  if (!isoString) return "Recently";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return "Recently";
+  const diffMinutes = Math.floor((Date.now() - date.getTime()) / 60000);
+  if (diffMinutes < 1) return "Just now";
+  if (diffMinutes < 60) return `${diffMinutes}m ago`;
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  return "Yesterday";
+}
+
+function toLandingStatus(record: ApiStatusRecord, index: number): LandingStatus {
+  const name = record.authorName ?? "Scuib User";
+  const parts = name.trim().split(/\s+/);
+  const initials =
+    parts.length >= 2
+      ? `${parts[0].charAt(0)}${parts[1].charAt(0)}`.toUpperCase()
+      : name.trim().slice(0, 2).toUpperCase() || "SC";
+
+  return {
+    id: record.id,
+    name,
+    avatarColor: AVATAR_PALETTE[index % AVATAR_PALETTE.length],
+    avatarInitials: initials,
+    avatarUrl: record.authorAvatarUrl,
+    type: record.type,
+    imageUrl: record.mediaUrl ?? "",
+    caption: record.textContent ?? "",
+    backgroundColor: record.backgroundColor,
+    views: record.viewCount,
+    time: formatLandingRelativeTime(record.createdAt),
+    hasUnseen: !record.viewedByMe,
+    isLive: true,
+  };
+}
+
+const MOCK_STATUSES: LandingStatus[] = [
   {
     id: "arjun",
     name: "Arjun das",
     avatarColor: "#2D6A4F",
     avatarInitials: "AD",
+    type: "image",
     imageUrl:
       "https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=800&q=80",
     caption: "Exploring new horizons 🌄",
     views: 247,
     time: "2h ago",
     hasUnseen: false,
+    isLive: false,
   },
   {
     id: "elisa",
     name: "Elisa das",
     avatarColor: "#ED7E1C",
     avatarInitials: "ED",
+    type: "image",
     imageUrl:
       "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=800&q=80",
     caption: "Golden hour vibes ✨",
     views: 183,
     time: "4h ago",
     hasUnseen: true,
+    isLive: false,
   },
   {
     id: "karthick",
     name: "Karthick...",
     avatarColor: "#4F3422",
     avatarInitials: "KV",
+    type: "image",
     imageUrl:
       "https://images.unsplash.com/photo-1522529599102-193c0d76b5b6?w=800&q=80",
     caption: "Late night coding sessions 💻",
     views: 312,
     time: "5h ago",
     hasUnseen: true,
+    isLive: false,
   },
   {
     id: "antony",
     name: "Antony..",
     avatarColor: "#736B66",
     avatarInitials: "AM",
+    type: "image",
     imageUrl:
       "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=800&q=80",
     caption: "New project dropping soon 🚀",
     views: 128,
     time: "8h ago",
     hasUnseen: false,
+    isLive: false,
   },
   {
     id: "priya",
     name: "Priya S.",
     avatarColor: "#926247",
     avatarInitials: "PS",
+    type: "image",
     imageUrl:
       "https://images.unsplash.com/photo-1489424731084-a5d8b219a5bb?w=800&q=80",
     caption: "Weekend adventures 🏕️",
     views: 95,
     time: "10h ago",
     hasUnseen: true,
+    isLive: false,
   },
   {
     id: "ravi",
     name: "Ravi K.",
     avatarColor: "#2B6BED",
     avatarInitials: "RK",
+    type: "image",
     imageUrl:
       "https://images.unsplash.com/photo-1519085360753-af0119f7cbe7?w=800&q=80",
     caption: "Shipped a new feature today! 🎉",
     views: 204,
     time: "12h ago",
     hasUnseen: false,
+    isLive: false,
   },
 ];
 
@@ -115,7 +175,7 @@ function StoryAvatar({
   onClick,
   size = "md",
 }: {
-  status: MockStatus;
+  status: LandingStatus;
   isActive?: boolean;
   onClick: () => void;
   size?: "sm" | "md";
@@ -200,6 +260,7 @@ function StoryProgressBar({
 
 function StatusViewer({
   status,
+  totalCount,
   statusIndex,
   onNext,
   onPrev,
@@ -208,7 +269,8 @@ function StatusViewer({
   isCollapsed,
   onToggleCollapse,
 }: {
-  status: MockStatus;
+  status: LandingStatus;
+  totalCount: number;
   statusIndex: number;
   onNext: () => void;
   onPrev: () => void;
@@ -219,6 +281,7 @@ function StatusViewer({
 }) {
   const [progress, setProgress] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
+  const [showComments, setShowComments] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pausedAtRef = useRef<number>(0);
   const elapsedRef = useRef<number>(0);
@@ -231,6 +294,7 @@ function StatusViewer({
   const startProgress = useCallback(() => {
     setProgress(0);
     elapsedRef.current = 0;
+    pausedAtRef.current = 0;
     const startTime = Date.now();
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = setInterval(() => {
@@ -247,7 +311,12 @@ function StatusViewer({
   }, [onNext]);
 
   useEffect(() => {
-    startProgress();
+    setShowComments(false);
+    if (status.type !== "video") {
+      startProgress();
+    } else if (intervalRef.current) {
+      clearInterval(intervalRef.current);
+    }
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
@@ -258,7 +327,9 @@ function StatusViewer({
   // Pause / resume handlers
   const handlePauseStart = useCallback(() => {
     setIsPaused(true);
-    pausedAtRef.current = Date.now();
+    if (!pausedAtRef.current) {
+      pausedAtRef.current = Date.now();
+    }
   }, []);
 
   const handlePauseEnd = useCallback(() => {
@@ -268,6 +339,14 @@ function StatusViewer({
     }
     setIsPaused(false);
   }, []);
+
+  useEffect(() => {
+    if (showComments) {
+      handlePauseStart();
+    } else {
+      handlePauseEnd();
+    }
+  }, [showComments, handlePauseStart, handlePauseEnd]);
 
   // Pointer down/up for tap zones (hold >= 200ms = pause only, tap < 200ms = navigate)
   const handleZonePointerDown = useCallback(() => {
@@ -307,26 +386,67 @@ function StatusViewer({
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-black select-none">
-      {/* Background image */}
-      <AnimatePresence mode="wait">
-        <motion.img
+      {/* Status media content */}
+      {status.type === "text" ? (
+        <div
+          className="absolute inset-0 flex items-center justify-center p-8 text-center"
+          style={{
+            backgroundColor: status.backgroundColor ?? DEFAULT_GROUP_ACCENT_CHOICES[0],
+          }}
+        >
+          <p className="max-w-xs text-2xl font-bold leading-relaxed text-white drop-shadow">
+            {status.caption}
+          </p>
+        </div>
+      ) : status.type === "file" && status.imageUrl ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#1c1613] px-8 text-center">
+          <div className="relative z-20 flex max-w-xs flex-col items-center gap-3 rounded-2xl bg-white/10 p-6 backdrop-blur-md">
+            <FileText size={40} className="text-[#3aa757]" />
+            <p className="w-full truncate text-sm font-semibold text-white">
+              {status.imageUrl.split("/").pop()?.split("?")[0] || "Attached file"}
+            </p>
+            <a
+              href={status.imageUrl}
+              target="_blank"
+              rel="noreferrer noopener"
+              onPointerDown={(e) => e.stopPropagation()}
+              className="flex items-center gap-1.5 rounded-full bg-[#3aa757] px-4 py-2 text-xs font-semibold text-white hover:bg-[#32934b]"
+            >
+              <ExternalLink size={14} />
+              Open file
+            </a>
+          </div>
+        </div>
+      ) : status.type === "video" && status.imageUrl ? (
+        <video
           key={status.id}
           src={status.imageUrl}
-          alt={status.caption}
+          autoPlay
+          playsInline
+          onEnded={onNext}
           className="absolute inset-0 w-full h-full object-cover"
-          initial={{ opacity: 0, scale: 1.04 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.3 }}
         />
-      </AnimatePresence>
+      ) : (
+        <AnimatePresence mode="wait">
+          <motion.img
+            key={status.id}
+            src={status.imageUrl}
+            alt={status.caption || status.name}
+            className="absolute inset-0 w-full h-full object-cover"
+            initial={{ opacity: 0, scale: 1.04 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.3 }}
+          />
+        </AnimatePresence>
+      )}
 
       {/* Gradient overlays */}
       <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-transparent to-black/65 pointer-events-none" />
 
       {/* Progress bars */}
       <StoryProgressBar
-        total={MOCK_STATUSES.length}
+        total={totalCount}
         current={statusIndex}
         progress={progress}
       />
@@ -414,34 +534,70 @@ function StatusViewer({
         </button>
       )}
 
-      {/* Bottom overlay – caption + view count (above the CTA) */}
+      {/* Bottom overlay – caption + view count + comment button */}
       <div className="absolute bottom-[7.5rem] md:bottom-6 left-0 right-0 px-4 z-20">
-        <p className="text-white text-base font-semibold drop-shadow mb-2">
-          {status.caption}
-        </p>
+        {status.caption && status.type !== "text" ? (
+          <p className="text-white text-base font-semibold drop-shadow mb-2">
+            {status.caption}
+          </p>
+        ) : null}
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 rounded-full bg-black/40 backdrop-blur-sm px-3 py-1.5">
-            <EyeIcon className="h-4 w-4 text-white" />
-            <span className="text-white text-xs font-bold">{status.views}</span>
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 rounded-full bg-black/45 backdrop-blur-sm px-3 py-1.5">
+              <EyeIcon className="h-4 w-4 text-white" />
+              <span className="text-white text-xs font-bold">{status.views}</span>
+            </div>
+            {status.isLive ? (
+              <button
+                type="button"
+                onClick={() => setShowComments(true)}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="flex items-center gap-1.5 rounded-full bg-black/50 backdrop-blur-sm px-3.5 py-1.5 text-white text-xs font-semibold hover:bg-black/70 transition-colors"
+              >
+                <MessageCircle className="h-4 w-4" />
+                <span>Comment</span>
+              </button>
+            ) : null}
           </div>
           <div className="flex items-center gap-3">
-            <Link
-              href="/signin"
-              className="text-white/80 hover:text-white transition-colors"
-              aria-label="Like"
-            >
-              <Heart className="h-5 w-5" />
-            </Link>
-            <Link
-              href="/signin"
-              className="text-white/80 hover:text-white transition-colors"
-              aria-label="Share"
-            >
-              <Send className="h-5 w-5" />
-            </Link>
+            {status.isLive ? (
+              <Link
+                href={`/status/${status.id}`}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="text-white/85 hover:text-white transition-colors"
+                aria-label="Open status link"
+              >
+                <Send className="h-5 w-5" />
+              </Link>
+            ) : (
+              <>
+                <Link
+                  href="/signin"
+                  className="text-white/80 hover:text-white transition-colors"
+                  aria-label="Like"
+                >
+                  <Heart className="h-5 w-5" />
+                </Link>
+                <Link
+                  href="/signin"
+                  className="text-white/80 hover:text-white transition-colors"
+                  aria-label="Share"
+                >
+                  <Send className="h-5 w-5" />
+                </Link>
+              </>
+            )}
           </div>
         </div>
       </div>
+
+      {/* Public guest comment sheet */}
+      {showComments && status.isLive ? (
+        <StatusCommentSheet
+          statusId={status.id}
+          onClose={() => setShowComments(false)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -485,7 +641,7 @@ function DesktopStatusList({
   activeId,
   onSelect,
 }: {
-  statuses: MockStatus[];
+  statuses: LandingStatus[];
   activeId: string;
   onSelect: (id: string) => void;
 }) {
@@ -597,7 +753,7 @@ function MobileStoryStrip({
   activeId,
   onSelect,
 }: {
-  statuses: MockStatus[];
+  statuses: LandingStatus[];
   activeId: string;
   onSelect: (id: string) => void;
 }) {
@@ -711,22 +867,43 @@ function MobileSignInCta() {
 // ─── Root component ────────────────────────────────────────────────────────────
 
 export function StatusLandingPage() {
+  const [statuses, setStatuses] = useState<LandingStatus[]>(MOCK_STATUSES);
   const [activeIndex, setActiveIndex] = useState(0);
   const [stripCollapsed, setStripCollapsed] = useState(false);
-  const activeStatus = MOCK_STATUSES[activeIndex];
+
+  useEffect(() => {
+    let active = true;
+    fetchStatusFeed()
+      .then((records) => {
+        if (!active || records.length === 0) return;
+        setStatuses(records.map((r, i) => toLandingStatus(r, i)));
+        setActiveIndex(0);
+      })
+      .catch(() => {
+        // Keep fallback showcase statuses if public feed is unreachable
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const activeStatus = statuses[activeIndex] ?? statuses[0];
 
   const handleNext = useCallback(() => {
-    setActiveIndex((i) => Math.min(i + 1, MOCK_STATUSES.length - 1));
-  }, []);
+    setActiveIndex((i) => Math.min(i + 1, statuses.length - 1));
+  }, [statuses.length]);
 
   const handlePrev = useCallback(() => {
     setActiveIndex((i) => Math.max(i - 1, 0));
   }, []);
 
-  const handleSelect = useCallback((id: string) => {
-    const idx = MOCK_STATUSES.findIndex((s) => s.id === id);
-    if (idx !== -1) setActiveIndex(idx);
-  }, []);
+  const handleSelect = useCallback(
+    (id: string) => {
+      const idx = statuses.findIndex((s) => s.id === id);
+      if (idx !== -1) setActiveIndex(idx);
+    },
+    [statuses],
+  );
 
   return (
     <div className="flex flex-col h-[100dvh] overflow-hidden bg-[#FAF6F1]">
@@ -739,7 +916,7 @@ export function StatusLandingPage() {
 
         {/* Desktop story list */}
         <DesktopStatusList
-          statuses={MOCK_STATUSES}
+          statuses={statuses}
           activeId={activeStatus.id}
           onSelect={handleSelect}
         />
@@ -759,7 +936,7 @@ export function StatusLandingPage() {
               >
                 <MobileHeader onToggleCollapse={() => setStripCollapsed(true)} />
                 <MobileStoryStrip
-                  statuses={MOCK_STATUSES}
+                  statuses={statuses}
                   activeId={activeStatus.id}
                   onSelect={handleSelect}
                 />
@@ -771,11 +948,12 @@ export function StatusLandingPage() {
           <div className="relative flex-1 min-h-0">
             <StatusViewer
               status={activeStatus}
+              totalCount={statuses.length}
               statusIndex={activeIndex}
               onNext={handleNext}
               onPrev={handlePrev}
               hasPrev={activeIndex > 0}
-              hasNext={activeIndex < MOCK_STATUSES.length - 1}
+              hasNext={activeIndex < statuses.length - 1}
               isCollapsed={stripCollapsed}
               onToggleCollapse={() => setStripCollapsed((v) => !v)}
             />

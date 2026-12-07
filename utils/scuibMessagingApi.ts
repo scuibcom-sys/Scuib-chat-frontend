@@ -127,6 +127,9 @@ export type ApiAttachmentRecord = {
   name: string;
   url: string | null;
   mimeType: string | null;
+  fileType?: string | null;
+  fileSize?: number | null;
+  thumbnailUrl?: string | null;
   file?: File | null;
   uploadStatus?: "local" | "uploaded";
 };
@@ -342,6 +345,9 @@ function stripAttachmentRuntimeFields(
     name: attachment.name,
     url: attachment.url,
     mimeType: attachment.mimeType,
+    ...(attachment.fileType ? { fileType: attachment.fileType } : {}),
+    ...(typeof attachment.fileSize === "number" ? { fileSize: attachment.fileSize } : {}),
+    ...(attachment.thumbnailUrl ? { thumbnailUrl: attachment.thumbnailUrl } : {}),
     file: null,
     uploadStatus: "uploaded",
   };
@@ -393,6 +399,9 @@ function normalizeAttachment(rawAttachment: unknown, index: number): ApiAttachme
     name,
     url,
     mimeType: readString(rawAttachment, ["content_type", "mime_type", "type"]),
+    fileType: readString(rawAttachment, ["file_type", "fileType"]),
+    fileSize: readNumber(rawAttachment, ["file_size", "fileSize"]),
+    thumbnailUrl: readString(rawAttachment, ["thumbnail_url", "thumbnailUrl"]),
     file: null,
     uploadStatus: "uploaded",
   };
@@ -417,6 +426,9 @@ function normalizeTopLevelFileAttachment(
     name: attachmentName,
     url: fileUrl,
     mimeType: readString(rawMessage, ["content_type", "mime_type", "type"]),
+    fileType: readString(rawMessage, ["file_type", "fileType"]),
+    fileSize: readNumber(rawMessage, ["file_size", "fileSize"]),
+    thumbnailUrl: readString(rawMessage, ["thumbnail_url", "thumbnailUrl"]),
     file: null,
     uploadStatus: "uploaded",
   };

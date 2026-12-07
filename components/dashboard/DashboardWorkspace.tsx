@@ -5282,6 +5282,13 @@ export function DashboardWorkspace({
       return;
     }
 
+    const MAX_CHAT_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+    const oversizedFile = files.find((file) => file.size > MAX_CHAT_ATTACHMENT_BYTES);
+    if (oversizedFile) {
+      setMessageActionError("File too large. Maximum size is 50 MB.");
+      return;
+    }
+
     const nextAttachments = files.map((file, index) => ({
       id: `attachment-${Date.now()}-${index}`,
       name: file.name,
@@ -9539,6 +9546,11 @@ function getAttachmentKind(attachment: ApiAttachmentRecord): AttachmentKind {
   const mimeType = attachment.mimeType?.toLowerCase() ?? "";
   if (mimeType.startsWith("image/")) return "image";
   if (mimeType.startsWith("video/")) return "video";
+
+  const fileType = attachment.fileType?.toLowerCase() ?? "";
+  if (fileType === "image") return "image";
+  if (fileType === "video") return "video";
+  if (fileType === "file") return "file";
 
   const source = (attachment.url ?? attachment.name ?? "").toLowerCase();
   if (/\.(png|jpe?g|gif|webp|bmp|svg|avif|heic)(\?|#|$)/.test(source)) return "image";

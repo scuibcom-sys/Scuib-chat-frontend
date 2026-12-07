@@ -3,8 +3,8 @@ import {
   type AuthTokens,
   apiRequest,
   buildDisplayName,
-  buildCloudinarySignedUploadRequest,
   extractArrayPayload,
+  getNestedRecord,
   isRecord,
   readBoolean,
   readMediaUrl,
@@ -16,40 +16,20 @@ import {
 } from "@/utils/scuibApi";
 
 /**
- * Status feature API client.
- *
- * Backend contract (confirmed by founder, see status-feature-spec.md):
- *   GET    /api/statuses/                 Feed — active statuses, pinned contacts first
- *   POST   /api/statuses/                 Create a new status
- *   GET    /api/statuses/me/              Your own statuses + view counts
- *   DELETE /api/statuses/<pk>/            Delete your status
- *   POST   /api/statuses/<pk>/view/       Record that you viewed a status
- *   GET    /api/statuses/<pk>/view/       View count + viewer list (owner only)
- *   GET    /api/statuses/pins/            List your pinned contacts
- *   POST   /api/statuses/pins/            Pin a contact
- *   DELETE /api/statuses/pins/<user_id>/  Unpin a contact
- *
- * Server-enforced business rules (client mirrors these for instant feedback,
- * but the server remains the source of truth):
- *   - Max 50 statuses per user per day
- *   - 24-hour automatic expiry
- *   - Videos <= 5 minutes
- *   - Max 10 pinned contacts
- *   - Only the owner can delete their status
- *   - Only the owner sees the viewer list (everyone sees the view count)
- *
- * Media upload (photo/video/file) follows a 4-step flow confirmed by the
- * backend dev (FE_STATUS_UPLOAD_CONSUMPTION.md):
- *   1. POST /api/statuses/upload/       — create placeholder, get signature
- *   2. Upload directly to Cloudinary    — using the returned signature
- *   3. POST /api/statuses/upload/confirm/ — confirm with status_id + public_id
- *   4. Status is now live
- *
- * `authenticatedApiRequest` in scuibApi.ts is not exported, so — following
- * the same precedent already set in scuibMessagingApi.ts (which keeps its
- * own local copy) — this file defines a local equivalent below with
- * identical refresh-on-401 behavior, rather than reimplementing it ad hoc
- * per call.
+ * Status feature API client aligned with FRONTEND.md:
+ *   GET    /api/statuses/                   Public feed — active statuses, pinned first
+ *   GET    /api/statuses/<pk>/              Public single status (404 if expired unless owner)
+ *   POST   /api/statuses/                   Create status (login)
+ *   GET    /api/statuses/me/                Own statuses + view counts (login)
+ *   DELETE /api/statuses/<pk>/              Delete own status (login)
+ *   POST   /api/statuses/<pk>/view/         Record view (login)
+ *   GET    /api/statuses/<pk>/view/         View count + viewer list (owner only)
+ *   GET    /api/statuses/pins/              List pinned contacts (login)
+ *   POST   /api/statuses/pins/              Pin contact (login)
+ *   DELETE /api/statuses/pins/<user_id>/    Unpin contact (login)
+ *   POST   /api/statuses/media/signature/   Cloudinary direct upload signature (login)
+ *   GET/POST/DELETE /api/statuses/<pk>/comments/              Public GET & guest/auth POST
+ *   GET/POST/DELETE /api/statuses/comments/<cid>/replies/     Public GET & guest/token/auth POST
  */
 
 export const STATUS_DAILY_QUOTA = 50;
@@ -57,9 +37,41 @@ export const STATUS_MAX_PINNED_CONTACTS = 10;
 export const STATUS_MAX_VIDEO_SECONDS = 5 * 60;
 export const STATUS_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
+export const STATUS_MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+export const STATUS_MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+export const STATUS_MAX_FILE_BYTES = 50 * 1024 * 1024;
+
+export const ACCEPTED_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+]);
+
+export const ACCEPTED_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/quicktime",
+  "video/webm",
+  "video/avi",
+  "video/x-msvideo",
+]);
+
+export const ACCEPTED_FILE_MIMES = new Set([
+  "application/pdf",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/zip",
+  "application/x-zip-compressed",
+  "text/plain",
+]);
+
 const STATUS_COLLECTION_PATH = "/api/statuses/";
 const STATUS_OWN_PATH = "/api/statuses/me/";
 const STATUS_PINS_PATH = "/api/statuses/pins/";
+const STATUS_MEDIA_SIGNATURE_PATH = "/api/statuses/media/signature/";
 
 function statusDetailPath(statusId: string) {
   return `/api/statuses/${statusId}/`;
@@ -82,7 +94,7 @@ function commentRepliesPath(commentId: string | number) {
 }
 
 type StatusRequestInit = Omit<RequestInit, "body" | "headers"> & {
-  auth: Partial<AuthTokens>;
+  auth?: Partial<AuthTokens> | null;
   body?: unknown;
   headers?: HeadersInit;
   onAuthRefresh?: (tokens: AuthTokens) => void;
@@ -101,7 +113,7 @@ async function authenticatedApiRequest<T>(
         (error.status === 403 &&
           error.message.trim().toLowerCase().includes("token not valid")));
 
-    if (isExpiredToken && init.auth.refreshToken) {
+    if (isExpiredToken && init.auth?.refreshToken) {
       const refreshedTokens = await refreshAccessToken(init.auth.refreshToken);
       init.onAuthRefresh?.(refreshedTokens);
 
@@ -115,7 +127,7 @@ async function authenticatedApiRequest<T>(
   }
 }
 
-export type StatusContentType = "image" | "video" | "text";
+export type StatusContentType = "image" | "video" | "file" | "text";
 
 export type ApiStatusRecord = {
   id: string;
@@ -132,6 +144,7 @@ export type ApiStatusRecord = {
   viewCount: number;
   viewedByMe: boolean;
   isPinnedAuthor: boolean;
+  isExpired: boolean;
 };
 
 export type ApiStatusPinRecord = {
@@ -156,16 +169,28 @@ function getAuthorRecord(statusRecord: ApiRecord): ApiRecord | null {
 
 function resolveStatusType(record: ApiRecord): StatusContentType {
   const explicitType = readString(record, ["type", "content_type", "contentType", "kind"]);
-  if (explicitType === "image" || explicitType === "video" || explicitType === "text") {
+  if (
+    explicitType === "image" ||
+    explicitType === "video" ||
+    explicitType === "file" ||
+    explicitType === "text"
+  ) {
     return explicitType;
   }
 
   const mimeType = readString(record, ["mime_type", "mimeType"]);
   if (mimeType?.startsWith("video/")) return "video";
   if (mimeType?.startsWith("image/")) return "image";
+  if (mimeType) return "file";
 
   const mediaUrl = readMediaUrl(record, ["media_url", "mediaUrl", "url", "file_url", "fileUrl"]);
-  if (mediaUrl) return "image";
+  if (mediaUrl) {
+    const lowerUrl = mediaUrl.toLowerCase();
+    if (/\.(mp4|mov|webm|avi|m4v)(\?|#|$)/.test(lowerUrl)) return "video";
+    if (/\.(jpe?g|png|gif|webp|avif|svg)(\?|#|$)/.test(lowerUrl)) return "image";
+    if (/\.(pdf|docx?|xlsx?|zip|txt)(\?|#|$)/.test(lowerUrl)) return "file";
+    return "image";
+  }
 
   return "text";
 }
@@ -204,6 +229,7 @@ function normalizeStatus(rawStatus: unknown): ApiStatusRecord | null {
     viewCount: readNumber(rawStatus, ["view_count", "viewCount", "views"]) ?? 0,
     viewedByMe: readBoolean(rawStatus, ["viewed_by_me", "viewedByMe", "is_viewed", "isViewed"]) ?? false,
     isPinnedAuthor: readBoolean(rawStatus, ["is_pinned_author", "isPinnedAuthor", "author_is_pinned"]) ?? false,
+    isExpired: readBoolean(rawStatus, ["is_expired", "isExpired"]) ?? false,
   };
 }
 
@@ -237,9 +263,9 @@ function normalizeStatusViewer(rawViewer: unknown): ApiStatusViewerRecord | null
   };
 }
 
-/** GET /api/statuses/ — feed, pinned contacts first (server-ordered). */
+/** GET /api/statuses/ — feed, pinned contacts first (public or logged in). */
 export async function fetchStatusFeed(
-  tokens: Partial<AuthTokens>,
+  tokens?: Partial<AuthTokens> | null,
   onAuthRefresh?: (tokens: AuthTokens) => void,
 ) {
   const payload = await authenticatedApiRequest<unknown>(STATUS_COLLECTION_PATH, {
@@ -250,6 +276,25 @@ export async function fetchStatusFeed(
   return extractArrayPayload(payload, ["statuses", "results", "items", "data"])
     .map((status) => normalizeStatus(status))
     .filter((status): status is ApiStatusRecord => Boolean(status));
+}
+
+/** GET /api/statuses/<pk>/ — single status detail (public; expired returns 404 unless owner). */
+export async function fetchStatusById(
+  statusId: string,
+  tokens?: Partial<AuthTokens> | null,
+  onAuthRefresh?: (tokens: AuthTokens) => void,
+): Promise<ApiStatusRecord> {
+  const payload = await authenticatedApiRequest<unknown>(statusDetailPath(statusId), {
+    auth: tokens,
+    onAuthRefresh,
+  });
+
+  const candidate = getNestedRecord(payload, ["status", "data", "result"]) ?? payload;
+  const normalized = normalizeStatus(candidate);
+  if (!normalized) {
+    throw new ApiError("Unable to read status details from the API response.", 500, payload);
+  }
+  return normalized;
 }
 
 /** GET /api/statuses/me/ — your own active statuses + view counts. */
@@ -299,13 +344,19 @@ export async function createTextStatus(
 
 /**
  * POST /api/statuses/ — create a photo/video/file status from an
- * already-uploaded Cloudinary URL. Call uploadStatusMedia() first.
+ * already-uploaded Cloudinary URL (FRONTEND.md §3b Step 3).
  */
 export async function createMediaStatus(
-  input: { mediaUrl: string; mimeType: string | null; type: "image" | "video" | "file" },
+  input: {
+    mediaUrl: string;
+    mimeType: string | null;
+    type: "image" | "video" | "file";
+    text?: string | null;
+  },
   tokens: Partial<AuthTokens>,
   onAuthRefresh?: (tokens: AuthTokens) => void,
 ) {
+  const trimmedCaption = input.text?.trim();
   const payload = await authenticatedApiRequest<unknown>(STATUS_COLLECTION_PATH, {
     method: "POST",
     auth: tokens,
@@ -313,11 +364,12 @@ export async function createMediaStatus(
     body: {
       content_type: input.type,
       media_url: input.mediaUrl,
-      mime_type: input.mimeType,
+      ...(trimmedCaption ? { text_content: trimmedCaption } : {}),
     },
   });
 
-  const created = normalizeStatus(payload);
+  const candidate = getNestedRecord(payload, ["status", "data", "result"]) ?? payload;
+  const created = normalizeStatus(candidate);
   if (!created) {
     throw new ApiError("Unable to read the created status from the API response.", 500, payload);
   }
@@ -325,109 +377,157 @@ export async function createMediaStatus(
   return created;
 }
 
+function inferStatusMediaType(file: File): "image" | "video" | "file" {
+  const mime = file.type.toLowerCase();
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  if (["jpg", "jpeg", "png", "gif", "webp"].includes(ext)) return "image";
+  if (["mp4", "mov", "webm", "avi"].includes(ext)) return "video";
+  return "file";
+}
+
+function formatFileSizeMb(bytes: number) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 /**
- * Full 4-step media upload flow per backend dev spec
- * (FE_STATUS_UPLOAD_CONSUMPTION.md):
- *
- * Step 1 — POST /api/statuses/upload/
- *   Create a placeholder status and get back a status_id + Cloudinary
- *   upload signature.
- *
- * Step 2 — Upload directly to Cloudinary using the signature.
- *
- * Step 3 — POST /api/statuses/upload/confirm/
- *   Tell the backend the upload succeeded with the status_id and
- *   Cloudinary public_id.
- *
- * Step 4 — The status is now live.
+ * Validates size, MIME type, and video duration client-side per FRONTEND.md §3.
+ */
+export async function validateStatusMediaFile(
+  file: File,
+): Promise<"image" | "video" | "file"> {
+  const contentType = inferStatusMediaType(file);
+  const mime = file.type.toLowerCase();
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+
+  if (contentType === "image") {
+    if (mime && !ACCEPTED_IMAGE_MIMES.has(mime)) {
+      throw new ApiError(
+        `'${file.type}' is not allowed for image statuses. Accepted: jpeg, png, gif, webp.`,
+        400,
+      );
+    }
+    if (file.size > STATUS_MAX_IMAGE_BYTES) {
+      throw new ApiError(
+        `File is too large (${formatFileSizeMb(file.size)}). Maximum size for image statuses is 16 MB.`,
+        400,
+      );
+    }
+  } else if (contentType === "video") {
+    if (mime && !ACCEPTED_VIDEO_MIMES.has(mime)) {
+      throw new ApiError(
+        `'${file.type}' is not allowed for video statuses. Accepted: mp4, mov, webm, avi.`,
+        400,
+      );
+    }
+    if (file.size > STATUS_MAX_VIDEO_BYTES) {
+      throw new ApiError(
+        `File is too large (${formatFileSizeMb(file.size)}). Maximum size for video statuses is 100 MB.`,
+        400,
+      );
+    }
+    const durationSeconds = await readVideoDurationSeconds(file).catch(() => null);
+    if (durationSeconds !== null && durationSeconds > STATUS_MAX_VIDEO_SECONDS) {
+      throw new ApiError(
+        `Video duration (${durationSeconds.toFixed(0)}s) exceeds the 5-minute limit.`,
+        400,
+      );
+    }
+  } else {
+    const allowedExts = new Set(["pdf", "doc", "docx", "xls", "xlsx", "zip", "txt"]);
+    if ((mime && !ACCEPTED_FILE_MIMES.has(mime)) && !allowedExts.has(ext)) {
+      throw new ApiError(
+        `'${file.type || ext || "unknown"}' is not allowed for file statuses. Accepted: pdf, doc, docx, xls, xlsx, zip, txt.`,
+        400,
+      );
+    }
+    if (file.size > STATUS_MAX_FILE_BYTES) {
+      throw new ApiError(
+        `File is too large (${formatFileSizeMb(file.size)}). Maximum size for file statuses is 50 MB.`,
+        400,
+      );
+    }
+  }
+
+  return contentType;
+}
+
+/**
+ * Direct-to-CDN upload flow per FRONTEND.md §3b:
+ *   Step 1 — POST /api/statuses/media/signature/
+ *   Step 2 — POST https://api.cloudinary.com/v1_1/{cloud_name}/upload
+ *            with strictly: file, api_key, timestamp, signature, folder
+ *   Step 3 — Caller invokes createMediaStatus() -> POST /api/statuses/ with media_url
  */
 export async function uploadStatusMedia(
   file: File,
   contentType: "image" | "video" | "file",
   tokens: Partial<AuthTokens>,
   onAuthRefresh?: (tokens: AuthTokens) => void,
+  statusId?: string,
 ) {
-  if (file.type.startsWith("video/")) {
-    const durationSeconds = await readVideoDurationSeconds(file).catch(() => null);
-    if (durationSeconds !== null && durationSeconds > STATUS_MAX_VIDEO_SECONDS) {
-      throw new ApiError("Videos for your status must be 5 minutes or shorter.", 400);
-    }
-  }
+  await validateStatusMediaFile(file);
 
-  // Step 1: Create placeholder status and get upload signature
-  const initPayload = await authenticatedApiRequest<unknown>("/api/statuses/upload/", {
+  // Step 1: Request signature from backend
+  const sigPayload = await authenticatedApiRequest<unknown>(STATUS_MEDIA_SIGNATURE_PATH, {
     method: "POST",
     auth: tokens,
     onAuthRefresh,
-    body: {
-      content_type: contentType,
-      file_name: file.name,
-      mime_type: file.type || null,
-    },
+    body: statusId ? { status_id: statusId } : {},
   });
 
-  const initRecord = isRecord(initPayload) ? initPayload : null;
-  const statusId = readString(initRecord, ["status_id", "statusId", "id", "pk"]);
-  if (!statusId) {
-    throw new ApiError("Backend didn't return a status ID for the upload.", 500, initPayload);
+  const sigRecord =
+    getNestedRecord(sigPayload, ["data", "result"]) ??
+    getNestedRecord(sigPayload, ["data"]) ??
+    getNestedRecord(sigPayload, ["result"]) ??
+    (isRecord(sigPayload) ? sigPayload : null);
+
+  const cloudName = readString(sigRecord, ["cloud_name", "cloudName"]);
+  const apiKey = readString(sigRecord, ["api_key", "apiKey"]);
+  const signature = readString(sigRecord, ["signature"]);
+  const timestamp = readString(sigRecord, ["timestamp"]);
+  const folder = readString(sigRecord, ["folder"]);
+
+  if (!cloudName || !apiKey || !signature || !timestamp || !folder) {
+    throw new ApiError(
+      "The upload signature response is missing required Cloudinary fields.",
+      500,
+      sigPayload,
+    );
   }
 
-  // Step 2: Upload to Cloudinary using the signature from step 1
-  const resourceType = file.type.startsWith("video/") ? "video" : "image";
-  const { formEntries, uploadTargets } = buildCloudinarySignedUploadRequest(
-    initPayload,
-    file,
-    resourceType,
-  );
+  // Step 2: Upload straight to Cloudinary with ONLY the signed params
+  const uploadUrl = `https://api.cloudinary.com/v1_1/${cloudName}/upload`;
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("api_key", apiKey);
+  formData.append("timestamp", timestamp);
+  formData.append("signature", signature);
+  formData.append("folder", folder);
 
+  const uploadResponse = await fetch(uploadUrl, { method: "POST", body: formData });
+  const uploadResponseText = await uploadResponse.text();
   let uploadedFilePayload: unknown = null;
-  let lastUploadStatus = 500;
-
-  for (const uploadUrl of uploadTargets) {
-    const formData = new FormData();
-    for (const [key, value] of formEntries) {
-      formData.append(key, value);
-    }
-
-    const uploadResponse = await fetch(uploadUrl, { method: "POST", body: formData });
-    const uploadResponseText = await uploadResponse.text();
-    try {
-      uploadedFilePayload = uploadResponseText ? JSON.parse(uploadResponseText) : null;
-    } catch {
-      uploadedFilePayload = uploadResponseText || null;
-    }
-    lastUploadStatus = uploadResponse.status;
-
-    if (uploadResponse.ok) break;
+  try {
+    uploadedFilePayload = uploadResponseText ? JSON.parse(uploadResponseText) : null;
+  } catch {
+    uploadedFilePayload = uploadResponseText || null;
   }
 
   const uploadedRecord = isRecord(uploadedFilePayload) ? uploadedFilePayload : null;
   const secureUrl = readString(uploadedRecord, ["secure_url", "url", "file_url", "public_url"]);
-  const publicId = readString(uploadedRecord, ["public_id", "publicId"]);
 
-  if (!secureUrl || !publicId) {
+  if (!uploadResponse.ok || !secureUrl) {
     throw new ApiError(
-      lastUploadStatus === 401
+      uploadResponse.status === 401
         ? "Cloudinary rejected the upload signature."
         : "Unable to upload the selected file.",
-      lastUploadStatus,
+      uploadResponse.status || 500,
       uploadedFilePayload,
     );
   }
 
-  // Step 3: Confirm the upload with the backend
-  await authenticatedApiRequest<unknown>("/api/statuses/upload/confirm/", {
-    method: "POST",
-    auth: tokens,
-    onAuthRefresh,
-    body: {
-      status_id: statusId,
-      public_id: publicId,
-      secure_url: secureUrl,
-    },
-  });
-
-  // Step 4: Return the media info for use in the composer
   return {
     mediaUrl: secureUrl,
     mimeType: file.type || null,
@@ -594,6 +694,9 @@ export type ApiStatusCommentRecord = {
   statusId: string;
   text: string;
   createdAt: string | null;
+  displayName: string;
+  email: string | null;
+  isGuest: boolean;
 };
 
 export type ApiStatusReplyRecord = {
@@ -602,23 +705,30 @@ export type ApiStatusReplyRecord = {
   commentId: number;
   text: string;
   createdAt: string | null;
+  displayName: string;
+  email: string | null;
+  isGuest: boolean;
 };
 
-function normalizeComment(raw: unknown): ApiStatusCommentRecord | null {
+function normalizeComment(raw: unknown, fallbackStatusId?: string): ApiStatusCommentRecord | null {
   if (!isRecord(raw)) return null;
 
   const rawId = raw.id;
   const id = typeof rawId === "number" ? rawId : typeof rawId === "string" ? Number(rawId) : NaN;
   if (!Number.isFinite(id)) return null;
 
-  const userId = readString(raw, ["user", "user_id", "userId"]);
-  if (!userId) return null;
-
-  const statusId = readString(raw, ["status", "status_id", "statusId"]);
+  const userId = readString(raw, ["user", "user_id", "userId"]) ?? "";
+  const statusId = readString(raw, ["status", "status_id", "statusId"]) ?? fallbackStatusId ?? "";
   if (!statusId) return null;
 
   const text = readString(raw, ["text", "content", "body"]);
   if (!text) return null;
+
+  const email = readString(raw, ["email"]);
+  const displayName =
+    readString(raw, ["display_name", "displayName", "username", "author_name", "authorName"]) ??
+    email ??
+    (userId ? `User ${userId}` : "Guest");
 
   return {
     id,
@@ -626,30 +736,39 @@ function normalizeComment(raw: unknown): ApiStatusCommentRecord | null {
     statusId,
     text,
     createdAt: readString(raw, ["created_at", "createdAt"]),
+    displayName,
+    email,
+    isGuest: readBoolean(raw, ["is_guest", "isGuest"]) ?? false,
   };
 }
 
-function normalizeReply(raw: unknown): ApiStatusReplyRecord | null {
+function normalizeReply(raw: unknown, fallbackCommentId?: number): ApiStatusReplyRecord | null {
   if (!isRecord(raw)) return null;
 
   const rawId = raw.id;
   const id = typeof rawId === "number" ? rawId : typeof rawId === "string" ? Number(rawId) : NaN;
   if (!Number.isFinite(id)) return null;
 
-  const userId = readString(raw, ["user", "user_id", "userId"]);
-  if (!userId) return null;
+  const userId = readString(raw, ["user", "user_id", "userId"]) ?? "";
 
-  const rawCommentId = raw.comment;
-  const commentId =
+  const rawCommentId = raw.comment ?? raw.comment_id ?? raw.commentId;
+  const parsedCommentId =
     typeof rawCommentId === "number"
       ? rawCommentId
       : typeof rawCommentId === "string"
         ? Number(rawCommentId)
         : NaN;
+  const commentId = Number.isFinite(parsedCommentId) ? parsedCommentId : (fallbackCommentId ?? NaN);
   if (!Number.isFinite(commentId)) return null;
 
   const text = readString(raw, ["text", "content", "body"]);
   if (!text) return null;
+
+  const email = readString(raw, ["email"]);
+  const displayName =
+    readString(raw, ["display_name", "displayName", "username", "author_name", "authorName"]) ??
+    email ??
+    (userId ? `User ${userId}` : "Guest");
 
   return {
     id,
@@ -657,13 +776,16 @@ function normalizeReply(raw: unknown): ApiStatusReplyRecord | null {
     commentId,
     text,
     createdAt: readString(raw, ["created_at", "createdAt"]),
+    displayName,
+    email,
+    isGuest: readBoolean(raw, ["is_guest", "isGuest"]) ?? false,
   };
 }
 
-/** GET /api/statuses/<status_id>/comments/ — sorted oldest-first by the server. */
+/** GET /api/statuses/<status_id>/comments/ — public, sorted oldest-first by the server. */
 export async function fetchStatusComments(
   statusId: string,
-  tokens: Partial<AuthTokens>,
+  tokens?: Partial<AuthTokens> | null,
   onAuthRefresh?: (tokens: AuthTokens) => void,
 ): Promise<ApiStatusCommentRecord[]> {
   const payload = await authenticatedApiRequest<unknown>(statusCommentsPath(statusId), {
@@ -672,28 +794,42 @@ export async function fetchStatusComments(
   });
 
   return extractArrayPayload(payload, ["comments", "results", "items", "data"])
-    .map((item) => normalizeComment(item))
+    .map((item) => normalizeComment(item, statusId))
     .filter((item): item is ApiStatusCommentRecord => Boolean(item));
 }
 
-/** POST /api/statuses/<status_id>/comments/ — post a comment on a status. */
+/**
+ * POST /api/statuses/<status_id>/comments/ — public (guest via email or logged-in via token).
+ */
 export async function postStatusComment(
   statusId: string,
-  text: string,
-  tokens: Partial<AuthTokens>,
+  input: { text: string; email?: string } | string,
+  tokens?: Partial<AuthTokens> | null,
   onAuthRefresh?: (tokens: AuthTokens) => void,
-): Promise<void> {
-  const trimmed = text.trim();
+): Promise<ApiStatusCommentRecord | null> {
+  const rawText = typeof input === "string" ? input : input.text;
+  const trimmed = rawText.trim();
   if (!trimmed) {
     throw new ApiError("Comment text cannot be empty.", 400);
   }
 
-  await authenticatedApiRequest<unknown>(statusCommentsPath(statusId), {
+  const email = typeof input === "string" ? undefined : input.email?.trim();
+  const isLoggedIn = Boolean(tokens?.accessToken);
+
+  if (!isLoggedIn && !email) {
+    throw new ApiError("Email is required to comment without an account.", 400);
+  }
+
+  const body = isLoggedIn ? { text: trimmed } : { email, text: trimmed };
+  const payload = await authenticatedApiRequest<unknown>(statusCommentsPath(statusId), {
     method: "POST",
-    auth: tokens,
-    onAuthRefresh,
-    body: { text: trimmed },
+    auth: isLoggedIn ? tokens : null,
+    onAuthRefresh: isLoggedIn ? onAuthRefresh : undefined,
+    body,
   });
+
+  const commentObj = getNestedRecord(payload, ["comment", "data", "result"]) ?? payload;
+  return normalizeComment(commentObj, statusId);
 }
 
 /** DELETE /api/statuses/<status_id>/comments/ — delete a comment you authored. */
@@ -711,10 +847,10 @@ export async function deleteStatusComment(
   });
 }
 
-/** GET /api/statuses/comments/<comment_id>/replies/ — nested replies for a comment. */
+/** GET /api/statuses/comments/<comment_id>/replies/ — public nested replies for a comment. */
 export async function fetchCommentReplies(
   commentId: number,
-  tokens: Partial<AuthTokens>,
+  tokens?: Partial<AuthTokens> | null,
   onAuthRefresh?: (tokens: AuthTokens) => void,
 ): Promise<ApiStatusReplyRecord[]> {
   const payload = await authenticatedApiRequest<unknown>(commentRepliesPath(commentId), {
@@ -723,28 +859,53 @@ export async function fetchCommentReplies(
   });
 
   return extractArrayPayload(payload, ["replies", "results", "items", "data"])
-    .map((item) => normalizeReply(item))
+    .map((item) => normalizeReply(item, commentId))
     .filter((item): item is ApiStatusReplyRecord => Boolean(item));
 }
 
-/** POST /api/statuses/comments/<comment_id>/replies/ — reply to a comment. */
+/**
+ * POST /api/statuses/comments/<comment_id>/replies/ — public (email, signed token, or login).
+ * When `token` is provided from a notification email link, sends strictly `{ token, text }`.
+ */
 export async function postCommentReply(
   commentId: number,
-  text: string,
-  tokens: Partial<AuthTokens>,
+  input: { text: string; email?: string; token?: string } | string,
+  tokens?: Partial<AuthTokens> | null,
   onAuthRefresh?: (tokens: AuthTokens) => void,
-): Promise<void> {
-  const trimmed = text.trim();
+): Promise<ApiStatusReplyRecord | null> {
+  const rawText = typeof input === "string" ? input : input.text;
+  const trimmed = rawText.trim();
   if (!trimmed) {
     throw new ApiError("Reply text cannot be empty.", 400);
   }
 
-  await authenticatedApiRequest<unknown>(commentRepliesPath(commentId), {
+  const replyToken = typeof input === "string" ? undefined : input.token?.trim();
+  const email = typeof input === "string" ? undefined : input.email?.trim();
+  const isLoggedIn = Boolean(tokens?.accessToken);
+
+  let body: Record<string, unknown>;
+  let authToSend: Partial<AuthTokens> | null | undefined = null;
+
+  if (replyToken) {
+    body = { token: replyToken, text: trimmed };
+  } else if (isLoggedIn) {
+    body = { text: trimmed };
+    authToSend = tokens;
+  } else if (email) {
+    body = { email, text: trimmed };
+  } else {
+    throw new ApiError("Email is required to reply without an account.", 400);
+  }
+
+  const payload = await authenticatedApiRequest<unknown>(commentRepliesPath(commentId), {
     method: "POST",
-    auth: tokens,
-    onAuthRefresh,
-    body: { text: trimmed },
+    auth: authToSend,
+    onAuthRefresh: authToSend ? onAuthRefresh : undefined,
+    body,
   });
+
+  const replyObj = getNestedRecord(payload, ["reply", "data", "result"]) ?? payload;
+  return normalizeReply(replyObj, commentId);
 }
 
 /** DELETE /api/statuses/comments/<comment_id>/replies/ — delete a reply you authored. */
