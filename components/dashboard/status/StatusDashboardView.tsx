@@ -5,7 +5,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Eye,
+  FileText,
   Folder,
   MessageCircle,
   MessageSquare,
@@ -1160,6 +1162,31 @@ function StoryMediaRenderer({
     );
   }
 
+  if (status.type === "file" && status.mediaUrl) {
+    const fileName = status.mediaUrl.split("/").pop()?.split("?")[0] || "Attached file";
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center bg-[#1c1613] px-8 text-center">
+        <div className="flex max-w-xs flex-col items-center gap-3 rounded-2xl bg-white/10 p-6 backdrop-blur-md">
+          <FileText size={42} className="text-[#3aa757]" />
+          <p className="w-full truncate text-sm font-semibold text-white">{fileName}</p>
+          {status.textContent ? (
+            <p className="text-sm text-white/85">{status.textContent}</p>
+          ) : null}
+          <a
+            href={status.mediaUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            onPointerDown={(e) => e.stopPropagation()}
+            className="relative z-20 mt-1 flex items-center gap-1.5 rounded-full bg-[#3aa757] px-4 py-2 text-xs font-semibold text-white hover:bg-[#32934b]"
+          >
+            <ExternalLink size={14} />
+            Open file
+          </a>
+        </div>
+      </div>
+    );
+  }
+
   if (status.type === "video" && status.mediaUrl) {
     return (
       <div className="relative h-full w-full bg-black">
@@ -1171,6 +1198,13 @@ function StoryMediaRenderer({
           onEnded={onVideoEnded}
           className="h-full w-full object-cover"
         />
+        {status.textContent ? (
+          <div className="pointer-events-none absolute bottom-20 left-0 right-0 z-20 px-6 text-center">
+            <p className="inline-block rounded-xl bg-black/55 px-3.5 py-1.5 text-sm font-medium text-white backdrop-blur-sm">
+              {status.textContent}
+            </p>
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -1186,6 +1220,13 @@ function StoryMediaRenderer({
           className="object-cover"
           priority
         />
+        {status.textContent ? (
+          <div className="pointer-events-none absolute bottom-20 left-0 right-0 z-20 px-6 text-center">
+            <p className="inline-block rounded-xl bg-black/55 px-3.5 py-1.5 text-sm font-medium text-white backdrop-blur-sm">
+              {status.textContent}
+            </p>
+          </div>
+        ) : null}
       </div>
     );
   }

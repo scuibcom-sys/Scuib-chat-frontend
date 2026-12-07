@@ -185,10 +185,12 @@ const GENERIC_HTTP_ERROR_MESSAGES = new Set([
 
 const PROFILE_READ_PATHS = [
   "/api/profile/me/",
+  "/api/profiles/profile/me/",
 ];
 
 const PROFILE_WRITE_PATHS = [
   "/api/profile/me/",
+  "/api/profiles/profile/me/",
 ];
 
 let preferredProfileReadPath: string | null = null;
@@ -591,10 +593,9 @@ function parseErrorMessage(payload: unknown, fallback: string): string {
   }
 
   const directMessage = readString(payload, [
+    "error",
     "detail",
     "message",
-    "error",
-    "non_field_errors",
   ]);
 
   if (directMessage) {
@@ -603,7 +604,9 @@ function parseErrorMessage(payload: unknown, fallback: string): string {
 
   for (const [field, value] of Object.entries(payload)) {
     if (Array.isArray(value) && value.length > 0) {
-      return normalizeApiMessage(`${field}: ${value.join(", ")}`, fallback);
+      const joined = value.join(", ");
+      const formatted = field === "non_field_errors" ? joined : `${field}: ${joined}`;
+      return normalizeApiMessage(formatted, fallback);
     }
   }
 
@@ -698,15 +701,16 @@ export async function apiRequest<T>(
     headers.set("Authorization", authHeader);
   }
 
+  const isFormDataBody = typeof FormData !== "undefined" && init.body instanceof FormData;
   const hasBody = init.body !== undefined;
-  if (hasBody && !headers.has("Content-Type")) {
+  if (hasBody && !isFormDataBody && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
     headers,
-    body: hasBody ? JSON.stringify(init.body) : undefined,
+    body: hasBody ? (isFormDataBody ? (init.body as FormData) : JSON.stringify(init.body)) : undefined,
     cache: "no-store",
     credentials: "include",
   });
@@ -1751,15 +1755,18 @@ export async function updateProfile(
 
 export async function requestProfileAvatarUploadSignature(
   tokens: Partial<AuthTokens>,
-  body: Record<string, unknown>,
+  body: Record<string, unknown> = {},
   onAuthRefresh?: (tokens: AuthTokens) => void,
 ) {
-  return authenticatedApiRequest<unknown>("/api/profile/avatar/signature/", {
-    method: "POST",
-    auth: tokens,
-    onAuthRefresh,
-    body,
-  });
+  return authenticatedApiRequestWithFallbackPaths<unknown>(
+    ["/api/profiles/avatar/signature/", "/api/profile/avatar/signature/"],
+    {
+      method: "POST",
+      auth: tokens,
+      onAuthRefresh,
+      body,
+    },
+  );
 }
 
 export async function confirmProfileAvatarUpload(
@@ -1767,12 +1774,15 @@ export async function confirmProfileAvatarUpload(
   body: Record<string, unknown>,
   onAuthRefresh?: (tokens: AuthTokens) => void,
 ) {
-  return authenticatedApiRequest<unknown>("/api/profile/avatar/confirm/", {
-    method: "POST",
-    auth: tokens,
-    onAuthRefresh,
-    body,
-  });
+  return authenticatedApiRequestWithFallbackPaths<unknown>(
+    ["/api/profiles/avatar/confirm/", "/api/profile/avatar/confirm/"],
+    {
+      method: "POST",
+      auth: tokens,
+      onAuthRefresh,
+      body,
+    },
+  );
 }
 
 async function parseUploadResponse(response: Response) {
@@ -2058,18 +2068,49 @@ export async function uploadProfileAvatar(
 ) {
   const signaturePayload = await requestProfileAvatarUploadSignature(
     tokens,
-    {
-      file_name: file.name,
-      content_type: file.type || undefined,
-      resource_type: "image",
-    },
+    {},
     onAuthRefresh,
   );
-  const { formEntries, signatureRecord, uploadTargets } = buildCloudinarySignedUploadRequest(
-    signaturePayload,
-    file,
-    "image",
-  );
+  const signatureRecord =
+    getNestedRecord(signaturePayload, ["data", "result"]) ??
+    getNestedRecord(signaturePayload, ["data"]) ??
+    getNestedRecord(signaturePayload, ["result"]) ??
+    (isRecord(signaturePayload) ? signaturePayload : null);
+
+  const cloudName = readString(signatureRecord, ["cloud_name", "cloudName"]);
+  const apiKey = readString(signatureRecord, ["api_key", "apiKey"]);
+  const signature = readString(signatureRecord, ["signature"]);
+  const timestamp = readString(signatureRecord, ["timestamp"]);
+  const folder = readString(signatureRecord, ["folder"]);
+
+  let formEntries: Array<[string, string | Blob]>;
+  let uploadTargets: string[];
+
+  if (cloudName && apiKey && signature && timestamp) {
+    // FRONTEND.md §6 / §3b: Backend signs ONLY timestamp + folder — do not add
+    // extra params (file_name, transforms, etc.) or Cloudinary rejects the signature.
+    formEntries = [
+      ["file", file],
+      ["api_key", apiKey],
+      ["timestamp", timestamp],
+      ["signature", signature],
+    ];
+    if (folder) {
+      formEntries.push(["folder", folder]);
+    }
+    uploadTargets = [
+      `https://api.cloudinary.com/v1_1/${cloudName}/upload`,
+      `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+    ];
+  } else {
+    const fallbackReq = buildCloudinarySignedUploadRequest(
+      signaturePayload,
+      file,
+      "image",
+    );
+    formEntries = fallbackReq.formEntries;
+    uploadTargets = fallbackReq.uploadTargets;
+  }
 
   let uploadedFilePayload: unknown = null;
   let lastUploadStatus = 500;
@@ -2136,6 +2177,9 @@ export async function uploadProfileAvatar(
   const confirmBodies = [
     {
       avatar_url: uploadedSecureUrl,
+    },
+    {
+      avatar_url: uploadedSecureUrl,
       public_id: uploadedPublicId,
       asset_id: uploadedAssetId,
     },
@@ -2144,26 +2188,11 @@ export async function uploadProfileAvatar(
       public_id: uploadedPublicId,
       asset_id: uploadedAssetId,
     },
-    {
-      profile_picture: uploadedSecureUrl,
-      public_id: uploadedPublicId,
-      asset_id: uploadedAssetId,
-    },
-    {
-      image: uploadedSecureUrl,
-      public_id: uploadedPublicId,
-      asset_id: uploadedAssetId,
-    },
-    {
-      secure_url: uploadedSecureUrl,
-      public_id: uploadedPublicId,
-      asset_id: uploadedAssetId,
-    },
   ];
 
   try {
     const confirmationPayload = await authenticatedApiRequestWithMethodAndBodyFallback<unknown>(
-      ["/api/profile/avatar/confirm/"],
+      ["/api/profiles/avatar/confirm/", "/api/profile/avatar/confirm/"],
       ["POST"],
       confirmBodies,
       {

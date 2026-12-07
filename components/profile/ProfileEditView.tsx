@@ -164,7 +164,7 @@ export function ProfileEditView() {
           linkedin: profile.linkedin,
           xHandle: profile.xHandle,
           portfolio: profile.portfolio,
-          avatarPreview: profile.avatarUrl,
+          avatarPreview: profile.avatarUrl || undefined,
           selectedCategories: normalizedCategories,
           selectedSkills: normalizedSkills,
         });

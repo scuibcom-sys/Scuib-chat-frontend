@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronLeft, MessageCircle, Send, Trash2, X, LogIn } from "lucide-react";
+import { ChevronLeft, Mail, MessageCircle, Send, Trash2, X } from "lucide-react";
 import Link from "next/link";
 
 import { useAuthStore } from "@/store/authStore";
@@ -17,6 +17,8 @@ import {
   type ApiStatusReplyRecord,
 } from "@/utils/scuibStatusApi";
 
+const GUEST_EMAIL_STORAGE_KEY = "scuib_guest_comment_email";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -25,9 +27,12 @@ type SheetView = "comments" | "replies";
 
 type StatusCommentSheetProps = {
   statusId: string;
-  tokens: Partial<AuthTokens>;
-  onAuthRefresh: (tokens: AuthTokens) => void;
-  onClose: () => void;
+  tokens?: Partial<AuthTokens> | null;
+  onAuthRefresh?: (tokens: AuthTokens) => void;
+  onClose?: () => void;
+  highlightedCommentId?: number | null;
+  replyToken?: string | null;
+  embedded?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -39,8 +44,13 @@ export function StatusCommentSheet({
   tokens,
   onAuthRefresh,
   onClose,
+  highlightedCommentId = null,
+  replyToken = null,
+  embedded = false,
 }: StatusCommentSheetProps) {
   const currentUser = useAuthStore((state) => state.user);
+  const accessToken = useAuthStore((state) => state.accessToken);
+  const isLoggedIn = Boolean(currentUser && (tokens?.accessToken ?? accessToken));
 
   const [view, setView] = useState<SheetView>("comments");
   const [activeComment, setActiveComment] = useState<ApiStatusCommentRecord | null>(null);
@@ -55,6 +65,14 @@ export function StatusCommentSheet({
   const [repliesLoading, setRepliesLoading] = useState(false);
   const [repliesError, setRepliesError] = useState<string | null>(null);
 
+  // -- Guest email & notification reply token state --
+  const [guestEmail, setGuestEmail] = useState(() =>
+    typeof window !== "undefined" ? window.localStorage.getItem(GUEST_EMAIL_STORAGE_KEY) ?? "" : "",
+  );
+  const [activeReplyToken, setActiveReplyToken] = useState<string | null>(() => replyToken ?? null);
+  const [tokenExpiredNotice, setTokenExpiredNotice] = useState<string | null>(null);
+  const autoOpenedForHighlightRef = useRef<string | null>(null);
+
   // -- Shared input state --
   const [inputText, setInputText] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -62,6 +80,7 @@ export function StatusCommentSheet({
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const highlightedCommentElRef = useRef<HTMLLIElement | null>(null);
 
   // ---------------------------------------------------------------------------
   // Load comments
@@ -113,6 +132,32 @@ export function StatusCommentSheet({
     [tokens, onAuthRefresh],
   );
 
+  // Scroll to highlighted comment and auto-open reply box when deep-linked with token
+  useEffect(() => {
+    if (commentsLoading || !highlightedCommentId) return;
+
+    const targetComment = comments.find((c) => c.id === highlightedCommentId);
+    if (!targetComment) return;
+
+    if (highlightedCommentElRef.current) {
+      highlightedCommentElRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+
+    const deepLinkKey = `${statusId}:${highlightedCommentId}:${replyToken ?? ""}`;
+    if (replyToken && activeReplyToken && autoOpenedForHighlightRef.current !== deepLinkKey) {
+      autoOpenedForHighlightRef.current = deepLinkKey;
+      void openReplies(targetComment);
+    }
+  }, [
+    commentsLoading,
+    comments,
+    highlightedCommentId,
+    replyToken,
+    activeReplyToken,
+    statusId,
+    openReplies,
+  ]);
+
   const backToComments = useCallback(() => {
     setView("comments");
     setActiveComment(null);
@@ -121,13 +166,15 @@ export function StatusCommentSheet({
   }, []);
 
   // ---------------------------------------------------------------------------
-  // Scroll list to bottom after new content is added
+  // Scroll list to bottom only when appending without deep-link highlight
   // ---------------------------------------------------------------------------
 
-  useEffect(() => {
-    const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [comments.length, replies.length]);
+  const isTokenReplyActive = Boolean(
+    view === "replies" &&
+      activeReplyToken &&
+      activeComment &&
+      (!highlightedCommentId || activeComment.id === highlightedCommentId),
+  );
 
   // ---------------------------------------------------------------------------
   // Submit: post a new comment or reply
@@ -137,25 +184,70 @@ export function StatusCommentSheet({
     const trimmed = inputText.trim();
     if (!trimmed || submitting) return;
 
+    const trimmedEmail = guestEmail.trim();
+    const needsGuestEmail = !isLoggedIn && !isTokenReplyActive;
+    if (needsGuestEmail && (!trimmedEmail || !trimmedEmail.includes("@"))) {
+      setSubmitError("Please enter a valid email address so your comment can be posted.");
+      return;
+    }
+
+    if (trimmedEmail && typeof window !== "undefined") {
+      window.localStorage.setItem(GUEST_EMAIL_STORAGE_KEY, trimmedEmail);
+    }
+
     setSubmitting(true);
     setSubmitError(null);
+    setTokenExpiredNotice(null);
 
     try {
       if (view === "comments") {
-        await postStatusComment(statusId, trimmed, tokens, onAuthRefresh);
+        await postStatusComment(
+          statusId,
+          isLoggedIn ? { text: trimmed } : { text: trimmed, email: trimmedEmail },
+          isLoggedIn ? tokens : null,
+          onAuthRefresh,
+        );
         setInputText("");
-        // Reload to get the server-assigned id/userId/createdAt
         await loadComments();
       } else if (activeComment) {
-        await postCommentReply(activeComment.id, trimmed, tokens, onAuthRefresh);
+        if (isTokenReplyActive && activeReplyToken) {
+          await postCommentReply(
+            activeComment.id,
+            { text: trimmed, token: activeReplyToken },
+            null,
+            undefined,
+          );
+        } else {
+          await postCommentReply(
+            activeComment.id,
+            isLoggedIn ? { text: trimmed } : { text: trimmed, email: trimmedEmail },
+            isLoggedIn ? tokens : null,
+            onAuthRefresh,
+          );
+        }
         setInputText("");
         const fetched = await fetchCommentReplies(activeComment.id, tokens, onAuthRefresh);
         setReplies(fetched);
       }
+      if (listRef.current) {
+        listRef.current.scrollTop = listRef.current.scrollHeight;
+      }
     } catch (error) {
-      setSubmitError(
-        error instanceof ApiError ? error.message : "Something went wrong. Please try again.",
-      );
+      if (error instanceof ApiError && error.status === 401 && isTokenReplyActive) {
+        // FRONTEND.md §5: Expired/invalid reply token falls back to guest email form
+        setActiveReplyToken(null);
+        setTokenExpiredNotice(
+          error.message || "This reply link is invalid or has expired. Enter your email to reply.",
+        );
+      } else if (error instanceof ApiError && error.status === 429) {
+        setSubmitError(
+          "You're sending too many requests. Please wait about 60 seconds and try again.",
+        );
+      } else {
+        setSubmitError(
+          error instanceof ApiError ? error.message : "Something went wrong. Please try again.",
+        );
+      }
     } finally {
       setSubmitting(false);
       inputRef.current?.focus();
@@ -163,9 +255,13 @@ export function StatusCommentSheet({
   }, [
     inputText,
     submitting,
+    guestEmail,
+    isLoggedIn,
+    isTokenReplyActive,
     view,
     statusId,
     activeComment,
+    activeReplyToken,
     tokens,
     onAuthRefresh,
     loadComments,
@@ -188,6 +284,7 @@ export function StatusCommentSheet({
 
   const handleDeleteComment = useCallback(
     async (comment: ApiStatusCommentRecord) => {
+      if (!tokens) return;
       try {
         await deleteStatusComment(statusId, comment.id, tokens, onAuthRefresh);
         setComments((prev) => prev.filter((c) => c.id !== comment.id));
@@ -206,7 +303,7 @@ export function StatusCommentSheet({
 
   const handleDeleteReply = useCallback(
     async (reply: ApiStatusReplyRecord) => {
-      if (!activeComment) return;
+      if (!activeComment || !tokens) return;
       try {
         await deleteCommentReply(activeComment.id, reply.id, tokens, onAuthRefresh);
         setReplies((prev) => prev.filter((r) => r.id !== reply.id));
@@ -224,9 +321,12 @@ export function StatusCommentSheet({
   // ---------------------------------------------------------------------------
 
   const placeholder = view === "comments" ? "Write a comment\u2026" : "Write a reply\u2026";
+  const containerClass = embedded
+    ? "flex h-full w-full flex-col bg-white"
+    : "absolute inset-x-0 bottom-0 z-30 flex max-h-[75%] flex-col rounded-t-2xl bg-white shadow-2xl";
 
   return (
-    <div className="absolute inset-x-0 bottom-0 z-20 flex max-h-[72%] flex-col rounded-t-2xl bg-white">
+    <div className={containerClass} onPointerDown={(e) => e.stopPropagation()}>
       {/* Header */}
       <div className="flex items-center justify-between border-b border-[#e7ebf1] px-4 py-3">
         <div className="flex items-center gap-2">
@@ -255,18 +355,20 @@ export function StatusCommentSheet({
 
         {view === "replies" && activeComment && (
           <span className="max-w-[50%] truncate text-xs text-[#7a8595]">
-            Replying to: &ldquo;{activeComment.text}&rdquo;
+            Replying to {activeComment.displayName}: &ldquo;{activeComment.text}&rdquo;
           </span>
         )}
 
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close comments"
-          className="rounded-full p-1 text-[#7a8595] hover:bg-[#f3f5f8]"
-        >
-          <X size={18} />
-        </button>
+        {onClose ? (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close comments"
+            className="rounded-full p-1 text-[#7a8595] hover:bg-[#f3f5f8]"
+          >
+            <X size={18} />
+          </button>
+        ) : null}
       </div>
 
       {/* Content list */}
@@ -277,6 +379,8 @@ export function StatusCommentSheet({
             isLoading={commentsLoading}
             loadError={commentsError}
             currentUserId={currentUser?.id ?? null}
+            highlightedCommentId={highlightedCommentId}
+            highlightedCommentElRef={highlightedCommentElRef}
             onRetry={loadComments}
             onOpenReplies={openReplies}
             onDelete={handleDeleteComment}
@@ -292,45 +396,68 @@ export function StatusCommentSheet({
         )}
       </div>
 
-      {/* Sticky input – authenticated users only; guests see a login prompt */}
+      {/* Sticky input — supports logged-in, guest email, and notification token reply */}
       <div className="border-t border-[#e7ebf1] px-4 pb-4 pt-3">
-        {currentUser ? (
-          <>
-            {submitError ? (
-              <p className="mb-2 text-xs text-red-500">{submitError}</p>
-            ) : null}
-            <div className="flex items-end gap-2">
-              <textarea
-                ref={inputRef}
-                rows={1}
-                value={inputText}
-                onChange={(e) => setInputText(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={placeholder}
+        {tokenExpiredNotice ? (
+          <p className="mb-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800">
+            {tokenExpiredNotice}
+          </p>
+        ) : null}
+
+        {isTokenReplyActive ? (
+          <p className="mb-2 text-[11px] font-medium text-[#3aa757]">
+            Replying directly via email notification link
+          </p>
+        ) : null}
+
+        {!isLoggedIn && !isTokenReplyActive ? (
+          <div className="mb-2">
+            <div className="relative flex items-center">
+              <Mail size={14} className="pointer-events-none absolute left-3 text-[#8a94a6]" />
+              <input
+                type="email"
+                value={guestEmail}
+                onChange={(e) => setGuestEmail(e.target.value)}
+                placeholder="Your email (required for guests)"
                 disabled={submitting}
-                className="flex-1 resize-none rounded-xl border border-[#e2e7ee] bg-[#f9fafb] px-3 py-2 text-sm text-[#1f2733] placeholder:text-[#b0bac5] focus:border-[#3aa757] focus:outline-none disabled:opacity-60"
-                style={{ maxHeight: "96px" }}
+                className="w-full rounded-xl border border-[#e2e7ee] bg-[#f9fafb] py-2 pl-8 pr-3 text-xs text-[#1f2733] placeholder:text-[#9aa5b5] focus:border-[#3aa757] focus:outline-none"
               />
-              <button
-                type="button"
-                onClick={handleSubmit}
-                disabled={!inputText.trim() || submitting}
-                aria-label="Send"
-                className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-[#3aa757] text-white transition-opacity disabled:opacity-40"
-              >
-                <Send size={16} />
-              </button>
             </div>
-          </>
-        ) : (
-          <Link
-            href="/signin"
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4F3422] py-2.5 text-sm font-bold text-white transition-colors hover:bg-[#3d2718]"
+            <div className="mt-1 flex items-center justify-between px-0.5 text-[11px] text-[#7a8595]">
+              <span>Your email stays your handle until you sign up.</span>
+              <Link href="/signin" className="font-semibold text-[#4F3422] hover:underline">
+                Sign in
+              </Link>
+            </div>
+          </div>
+        ) : null}
+
+        {submitError ? (
+          <p className="mb-2 text-xs font-medium text-red-500">{submitError}</p>
+        ) : null}
+
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={placeholder}
+            disabled={submitting}
+            className="flex-1 resize-none rounded-xl border border-[#e2e7ee] bg-[#f9fafb] px-3 py-2 text-sm text-[#1f2733] placeholder:text-[#b0bac5] focus:border-[#3aa757] focus:outline-none disabled:opacity-60"
+            style={{ maxHeight: "96px" }}
+          />
+          <button
+            type="button"
+            onClick={() => void handleSubmit()}
+            disabled={!inputText.trim() || submitting}
+            aria-label="Send"
+            className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-[#3aa757] text-white transition-opacity disabled:opacity-40"
           >
-            <LogIn size={15} />
-            Log in to comment
-          </Link>
-        )}
+            <Send size={16} />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -345,6 +472,8 @@ function CommentList({
   isLoading,
   loadError,
   currentUserId,
+  highlightedCommentId,
+  highlightedCommentElRef,
   onRetry,
   onOpenReplies,
   onDelete,
@@ -353,6 +482,8 @@ function CommentList({
   isLoading: boolean;
   loadError: string | null;
   currentUserId: string | null;
+  highlightedCommentId: number | null;
+  highlightedCommentElRef: React.MutableRefObject<HTMLLIElement | null>;
   onRetry: () => void;
   onOpenReplies: (comment: ApiStatusCommentRecord) => void;
   onDelete: (comment: ApiStatusCommentRecord) => void;
@@ -386,36 +517,54 @@ function CommentList({
 
   return (
     <ul className="flex flex-col gap-3">
-      {comments.map((comment) => (
-        <li key={comment.id} className="flex flex-col gap-1">
-          <div className="flex items-start gap-2">
-            <UserInitialAvatar userId={comment.userId} />
-            <div className="flex-1 rounded-xl bg-[#f3f5f8] px-3 py-2">
-              <p className="text-sm text-[#1f2733]">{comment.text}</p>
-              <p className="mt-0.5 text-xs text-[#b0bac5]">
-                {formatRelativeTime(comment.createdAt)}
-              </p>
-            </div>
-            {currentUserId === comment.userId ? (
-              <button
-                type="button"
-                onClick={() => onDelete(comment)}
-                aria-label="Delete comment"
-                className="mt-1 rounded p-1 text-[#b0bac5] hover:text-red-500"
-              >
-                <Trash2 size={14} />
-              </button>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            onClick={() => onOpenReplies(comment)}
-            className="ml-10 text-left text-xs font-medium text-[#3aa757]"
+      {comments.map((comment) => {
+        const isHighlighted = highlightedCommentId === comment.id;
+        return (
+          <li
+            key={comment.id}
+            ref={isHighlighted ? highlightedCommentElRef : undefined}
+            className="flex flex-col gap-1"
           >
-            Reply
-          </button>
-        </li>
-      ))}
+            <div className="flex items-start gap-2">
+              <UserInitialAvatar label={comment.displayName} />
+              <div
+                className={`flex-1 rounded-xl px-3 py-2 transition-colors ${
+                  isHighlighted
+                    ? "bg-[#e9fbf0] ring-2 ring-[#3aa757]"
+                    : "bg-[#f3f5f8]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-xs font-semibold text-[#1f2733]">
+                    {comment.displayName}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[#9aa5b5]">
+                    {formatRelativeTime(comment.createdAt)}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-sm text-[#1f2733]">{comment.text}</p>
+              </div>
+              {currentUserId && currentUserId === comment.userId ? (
+                <button
+                  type="button"
+                  onClick={() => onDelete(comment)}
+                  aria-label="Delete comment"
+                  className="mt-1 rounded p-1 text-[#b0bac5] hover:text-red-500"
+                >
+                  <Trash2 size={14} />
+                </button>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenReplies(comment)}
+              className="ml-10 text-left text-xs font-medium text-[#3aa757]"
+            >
+              Reply
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -459,14 +608,19 @@ function ReplyList({
     <ul className="flex flex-col gap-3">
       {replies.map((reply) => (
         <li key={reply.id} className="flex items-start gap-2">
-          <UserInitialAvatar userId={reply.userId} />
+          <UserInitialAvatar label={reply.displayName} />
           <div className="flex-1 rounded-xl bg-[#f3f5f8] px-3 py-2">
-            <p className="text-sm text-[#1f2733]">{reply.text}</p>
-            <p className="mt-0.5 text-xs text-[#b0bac5]">
-              {formatRelativeTime(reply.createdAt)}
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-xs font-semibold text-[#1f2733]">
+                {reply.displayName}
+              </span>
+              <span className="shrink-0 text-[11px] text-[#9aa5b5]">
+                {formatRelativeTime(reply.createdAt)}
+              </span>
+            </div>
+            <p className="mt-0.5 text-sm text-[#1f2733]">{reply.text}</p>
           </div>
-          {currentUserId === reply.userId ? (
+          {currentUserId && currentUserId === reply.userId ? (
             <button
               type="button"
               onClick={() => onDelete(reply)}
@@ -486,8 +640,8 @@ function ReplyList({
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/** Shows a deterministic coloured initial circle derived from the userId string. */
-function UserInitialAvatar({ userId }: { userId: string }) {
+/** Shows a deterministic coloured initial circle derived from the displayName string. */
+function UserInitialAvatar({ label }: { label: string }) {
   const PALETTE = [
     "#3aa757",
     "#4294F7",
@@ -497,11 +651,11 @@ function UserInitialAvatar({ userId }: { userId: string }) {
     "#F3C623",
   ];
   const colorIndex =
-    userId
+    label
       .split("")
       .reduce((acc, char) => acc + char.charCodeAt(0), 0) % PALETTE.length;
   const bg = PALETTE[colorIndex];
-  const initial = userId.trim().charAt(0).toUpperCase() || "?";
+  const initial = label.trim().charAt(0).toUpperCase() || "?";
 
   return (
     <span
