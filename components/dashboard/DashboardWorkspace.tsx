@@ -15,6 +15,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowDown,
   ArrowRight,
+  CircleDot,
   CornerDownRight,
   FileText,
   Link2,
@@ -22,7 +23,6 @@ import {
   LogOut,
   MessageCircleMore,
   Pencil,
-  Play,
   Plus,
   Reply,
   Search,
@@ -5399,11 +5399,19 @@ export function DashboardWorkspace({
     router.back();
   };
 
+  const handleOpenStatusComposer = useCallback(() => {
+    if (!accessToken) {
+      router.push("/signin");
+      return;
+    }
+    setIsStatusComposerOpen(true);
+  }, [accessToken, router]);
+
   return (
     <>
       <MobileDashboardWorkspace
         activeSection={activeSection}
-        onComposeStatus={() => setIsStatusComposerOpen(true)}
+        onComposeStatus={handleOpenStatusComposer}
         onOpenStatus={handleOpenStatus}
         statusFeedRefreshKey={statusFeedRefreshKey}
         onStatusFeedLoaded={handleStatusFeedLoaded}
@@ -5519,14 +5527,14 @@ export function DashboardWorkspace({
               <StatusDashboardView
                 mode="desktop"
                 onSwitchToMessages={handleMessagesNavigation}
-                onComposeStatus={() => setIsStatusComposerOpen(true)}
+                onComposeStatus={handleOpenStatusComposer}
                 refreshKey={statusFeedRefreshKey}
                 onUnreadCountChange={setUnreadStatusCount}
               />
             </div>
           ) : (
             <>
-              <div className="flex min-h-0 w-[290px] flex-col border-r border-[#E9DBD3] bg-[#FCF8F6] xl:w-[330px]">
+              <div className="flex min-h-0 w-[290px] shrink-0 flex-col overflow-x-hidden border-r border-[#E9DBD3] bg-[#FCF8F6] xl:w-[330px]">
             <DashboardListHeader
               icon={
                 activeSection === "groups" ? (
@@ -5537,13 +5545,14 @@ export function DashboardWorkspace({
               }
               title={activeSection === "groups" ? "Cliques" : "Messages"}
               counter={desktopListHeaderCount}
+              isLoading={activeSection === "groups" ? isGroupsLoading : isConversationsLoading}
               label={desktopListHeaderLabel}
             />
 
             {activeSection === "groups" ? (
               <div className="border-b border-[#E9DBD3]">
                 <StatusStrip
-                  onComposeStatus={() => setIsStatusComposerOpen(true)}
+                  onComposeStatus={handleOpenStatusComposer}
                   onOpenStatus={handleOpenStatus}
                   refreshKey={statusFeedRefreshKey}
                   onFeedLoaded={handleStatusFeedLoaded}
@@ -5653,7 +5662,7 @@ export function DashboardWorkspace({
                 )}
               </div>
             ) : (
-              <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
                 {conversationsError ? (
                   <div className="border-b border-[#EEE1DA] bg-[#FFF5EE] px-6 py-4 text-[14px] font-semibold text-[#8B4B1E]">
                     {conversationsError}
@@ -6373,8 +6382,8 @@ function MobileDashboardWorkspace({
                   value={discoverQuery}
                   onChange={onDiscoverQueryChange}
                 />
-              </div>
-              <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-[calc(132px+env(safe-area-inset-bottom))]">
+               </div>
+              <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-6 pb-[calc(132px+env(safe-area-inset-bottom))]">
                 {conversationsError ? (
                   <InlineNotice>{conversationsError}</InlineNotice>
                 ) : null}
@@ -6410,7 +6419,7 @@ function MobileDashboardWorkspace({
                 count={dashboardConversations.length}
                 label="PERSONAL CONVERSATIONS"
               />
-              <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-[calc(132px+env(safe-area-inset-bottom))]">
+              <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-6 pb-[calc(132px+env(safe-area-inset-bottom))]">
                 {conversationsError ? (
                   <InlineNotice>{conversationsError}</InlineNotice>
                 ) : null}
@@ -6463,6 +6472,7 @@ function MobileDashboardWorkspace({
                   count={
                     normalizedGroupSearchQuery ? dashboardGroups.length : joinedCount
                   }
+                  isLoading={isGroupsLoading}
                   label={normalizedGroupSearchQuery ? "SEARCH RESULTS" : "JOINED"}
                 />
                 <div className="border-b border-[#E9DBD3] px-2">
@@ -6771,11 +6781,13 @@ function MobileSectionHeader({
   icon,
   title,
   count,
+  isLoading = false,
   label,
 }: {
   icon: ReactNode;
   title: string;
   count: number;
+  isLoading?: boolean;
   label: string;
 }) {
   return (
@@ -6786,7 +6798,7 @@ function MobileSectionHeader({
           {title}
         </h2>
         <span className="ml-auto text-[16px] font-extrabold leading-none tracking-[-0.04em] text-[#996546]">
-          {count}
+          {isLoading ? "…" : count}
         </span>
       </div>
       <p className="mt-4 text-[11px] font-extrabold uppercase tracking-[0.16em] text-[#5C3A26]">
@@ -7052,12 +7064,12 @@ function MobileConversationCard({
             {conversation.name}
           </p>
           {conversation.time ? (
-            <span className="ml-auto text-[11px] font-extrabold uppercase tracking-[0.18em] text-[#5C3A26]">
+            <span className="ml-auto shrink-0 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[#5C3A26]">
               {conversation.time}
             </span>
           ) : null}
         </div>
-        <p className="mt-3 max-w-[188px] text-[16px] font-bold leading-[1.25] text-[#8B8079]">
+        <p className="mt-3 truncate text-[16px] font-bold leading-[1.25] text-[#8B8079]">
           {conversation.preview}
         </p>
       </div>
@@ -8040,9 +8052,9 @@ function DashboardNavIcon({
 }) {
   if (section === "status") {
     return (
-      <Play
+      <CircleDot
         size={size}
-        className="translate-x-0.5 fill-current"
+        strokeWidth={2.1}
         aria-hidden="true"
       />
     );
@@ -8114,7 +8126,10 @@ function MobileBottomNavigation({
   ];
 
   return (
-    <div className="fixed inset-x-0 bottom-0 z-40 flex justify-center">
+    <div
+      suppressHydrationWarning
+      className="fixed inset-x-0 bottom-0 z-40 flex justify-center"
+    >
       <div className="w-full bg-[#5C3A26] px-3 pb-[calc(1rem+env(safe-area-inset-bottom))] pt-4 sm:px-6 sm:pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pt-5">
         <div className="grid grid-cols-4 gap-1 sm:gap-3">
           {items.map((item) => {
@@ -8150,9 +8165,9 @@ function MobileBottomNavigation({
                       size={22}
                     />
                   ) : item.key === "status" ? (
-                    <Play
-                      size={22}
-                      className="translate-x-0.5 fill-current"
+                    <CircleDot
+                      size={23}
+                      strokeWidth={2.1}
                     />
                   ) : (
                     <UserRound
@@ -8279,7 +8294,7 @@ function DashboardRail({
 
         <div className="flex w-full flex-col items-center gap-5 pt-6 xl:gap-7 xl:pt-10">
           <RailButton
-            icon={<Play className="h-6 w-6 translate-x-0.5 fill-current xl:h-7 xl:w-7" />}
+            icon={<CircleDot className="h-6 w-6 xl:h-7 xl:w-7" strokeWidth={2.1} />}
             active={activeSection === "status"}
             badge={unreadStatusCount > 0 ? unreadStatusCount : undefined}
             onClick={onStatusClick}
@@ -8346,11 +8361,13 @@ function DashboardListHeader({
   icon,
   title,
   counter,
+  isLoading = false,
   label,
 }: {
   icon: ReactNode;
   title: string;
   counter: number;
+  isLoading?: boolean;
   label: string;
 }) {
   return (
@@ -8361,7 +8378,7 @@ function DashboardListHeader({
           {title}
         </h2>
         <span className="ml-auto text-[16px] font-extrabold text-[#8F6448] md:text-[22px] xl:text-[24px]">
-          {counter}
+          {isLoading ? "…" : counter}
         </span>
       </div>
       <p className="mt-3 text-[10px] font-extrabold uppercase tracking-[0.2em] text-[#5C3A26] xl:mt-4 xl:text-[11px] xl:tracking-[0.24em]">
@@ -8601,35 +8618,35 @@ function ConversationListItem({
   return (
     <button
       onClick={onClick}
-      className={`relative flex w-full items-center gap-4 border-b border-[#EEE1DA] px-4 py-4 text-left ${
+      className={`relative flex w-full min-w-0 items-center gap-4 overflow-hidden border-b border-[#EEE1DA] px-4 py-4 text-left ${
         isActive ? "bg-[#EEF3DF]" : "bg-transparent"
       }`}
     >
       {isActive && <div className="absolute inset-y-0 right-0 w-1 bg-[#9BB168]" />}
       <div
-        className="flex h-[64px] w-[64px] items-center justify-center rounded-full text-[30px] font-extrabold text-black"
+        className="flex h-[64px] w-[64px] shrink-0 items-center justify-center rounded-full text-[30px] font-extrabold text-black"
         style={{ backgroundColor: conversation.tone }}
       >
         {conversation.initial}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-2">
           <p className="truncate text-[18px] font-extrabold leading-none tracking-[-0.03em] text-[#5C3A26]">
             {conversation.name}
           </p>
           {conversation.time ? (
-            <span className="ml-auto text-[11px] font-extrabold uppercase tracking-[0.2em] text-[#5C3A26]">
+            <span className="ml-auto shrink-0 text-[11px] font-extrabold uppercase tracking-[0.18em] text-[#5C3A26]">
               {conversation.time}
             </span>
           ) : null}
         </div>
-        <p className="mt-3 max-w-[190px] text-[16px] font-semibold leading-6 text-[#7E6E66]">
+        <p className="mt-3 truncate text-[16px] font-semibold leading-6 text-[#7E6E66]">
           {conversation.preview}
         </p>
       </div>
       <UnreadCountBadge
         count={conversation.unreadCount}
-        className="flex h-8 w-8 items-center justify-center rounded-full text-[20px]"
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[20px]"
       />
     </button>
   );

@@ -1,12 +1,15 @@
 "use client";
 
-import Image from "next/image";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useAuthStore } from "@/store/authStore";
+import { StatusRingAvatar } from "./StatusRingAvatar";
 import {
+  fetchMyStatuses,
   fetchStatusFeed,
+  fetchStatusPins,
   groupStatusesByAuthor,
+  mergeStatusesWithOwn,
   sortStatusFeedPinnedFirst,
   type ApiStatusRecord,
 } from "@/utils/scuibStatusApi";
@@ -22,6 +25,8 @@ export type StatusStripEntry = {
   authorName: string;
   authorAvatarUrl: string | null;
   latestStatus: ApiStatusRecord;
+  totalCount: number;
+  viewedCount: number;
   hasUnviewed: boolean;
   isPinnedAuthor: boolean;
 };
@@ -50,6 +55,7 @@ export function StatusStrip({ onComposeStatus, onOpenStatus, refreshKey, onFeedL
   const setTokens = useAuthStore((state) => state.setTokens);
 
   const [feed, setFeed] = useState<ApiStatusRecord[]>([]);
+  const [ownStatusIds, setOwnStatusIds] = useState<Set<string>>(() => new Set());
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -95,9 +101,30 @@ export function StatusStrip({ onComposeStatus, onOpenStatus, refreshKey, onFeedL
 
     try {
       const tokens: Partial<AuthTokens> = { accessToken, refreshToken, tokenType };
-      const statuses = await fetchStatusFeed(tokens, handleAuthRefresh);
-      setFeed(statuses);
-      onFeedLoaded?.(statuses);
+      const [feedResult, ownResult, pinsResult] = await Promise.allSettled([
+        fetchStatusFeed(tokens, handleAuthRefresh),
+        fetchMyStatuses(tokens, handleAuthRefresh),
+        fetchStatusPins(tokens, handleAuthRefresh),
+      ]);
+
+      if (feedResult.status === "rejected" && ownResult.status === "rejected") {
+        throw feedResult.reason;
+      }
+
+      const feedStatuses = feedResult.status === "fulfilled" ? feedResult.value : [];
+      const ownStatuses = ownResult.status === "fulfilled" ? ownResult.value : [];
+      const pinnedIds = new Set(
+        pinsResult.status === "fulfilled" ? pinsResult.value.map((p) => p.userId) : [],
+      );
+
+      const merged = mergeStatusesWithOwn(feedStatuses, ownStatuses).map((status) => ({
+        ...status,
+        isPinnedAuthor:
+          Boolean(status.authorId && pinnedIds.has(status.authorId)) || status.isPinnedAuthor,
+      }));
+      setOwnStatusIds(new Set(ownStatuses.map((s) => s.id)));
+      setFeed(merged);
+      onFeedLoaded?.(merged);
     } catch (error) {
       setLoadError(
         error instanceof ApiError ? error.message : "Couldn't load statuses right now.",
@@ -115,19 +142,34 @@ export function StatusStrip({ onComposeStatus, onOpenStatus, refreshKey, onFeedL
 
   const { myEntry, otherEntries } = useMemo(() => {
     const grouped = groupStatusesByAuthor(feed);
-    const entries: StatusStripEntry[] = [];
+    const entries: Array<StatusStripEntry & { isOwn: boolean }> = [];
 
     for (const [authorId, statusesForAuthor] of grouped.entries()) {
       const latestStatus = statusesForAuthor[statusesForAuthor.length - 1];
       if (!latestStatus) continue;
+
+      const viewedCount = statusesForAuthor.filter((status) => status.viewedByMe).length;
+      const normalizedAuthorId = authorId.trim().toLowerCase();
+      const isOwn = Boolean(
+        statusesForAuthor.some((status) => ownStatusIds.has(status.id)) ||
+          (currentUser &&
+            (normalizedAuthorId === currentUser.id.trim().toLowerCase() ||
+              (currentUser.email &&
+                normalizedAuthorId === currentUser.email.trim().toLowerCase()) ||
+              (currentUser.username &&
+                normalizedAuthorId === currentUser.username.trim().toLowerCase()))),
+      );
 
       entries.push({
         authorId,
         authorName: latestStatus.authorName ?? "Unknown",
         authorAvatarUrl: latestStatus.authorAvatarUrl,
         latestStatus,
-        hasUnviewed: statusesForAuthor.some((status) => !status.viewedByMe),
+        totalCount: statusesForAuthor.length,
+        viewedCount,
+        hasUnviewed: viewedCount < statusesForAuthor.length,
         isPinnedAuthor: latestStatus.isPinnedAuthor,
+        isOwn,
       });
     }
 
@@ -135,25 +177,11 @@ export function StatusStrip({ onComposeStatus, onOpenStatus, refreshKey, onFeedL
     const sortedAuthorIds = sorted.map((status) => status.authorId ?? status.id);
     entries.sort((a, b) => sortedAuthorIds.indexOf(a.authorId) - sortedAuthorIds.indexOf(b.authorId));
 
-    const mine = currentUser
-      ? entries.find(
-          (entry) =>
-            entry.authorId === currentUser.id ||
-            (currentUser.email && entry.authorId === currentUser.email) ||
-            (currentUser.username && entry.authorId === currentUser.username)
-        )
-      : undefined;
-    const others = currentUser
-      ? entries.filter(
-          (entry) =>
-            entry.authorId !== currentUser.id &&
-            (!currentUser.email || entry.authorId !== currentUser.email) &&
-            (!currentUser.username || entry.authorId !== currentUser.username)
-        )
-      : entries;
+    const mine = entries.find((entry) => entry.isOwn);
+    const others = entries.filter((entry) => !entry.isOwn);
 
     return { myEntry: mine ?? null, otherEntries: others };
-  }, [feed, currentUser]);
+  }, [feed, currentUser, ownStatusIds]);
 
   if (loadError) {
     return (
@@ -168,82 +196,51 @@ export function StatusStrip({ onComposeStatus, onOpenStatus, refreshKey, onFeedL
 
   return (
     <div className="flex gap-4 overflow-x-auto px-4 py-3 scrollbar-none">
-      <StatusStripItem
-        label="My Status"
-        avatarUrl={myEntry?.authorAvatarUrl ?? currentUser?.avatarUrl ?? null}
-        ringState={myEntry ? "mine-posted" : "mine-empty"}
+      <button
+        type="button"
         onClick={myEntry ? () => onOpenStatus(myEntry) : onComposeStatus}
-        showAddBadge={!myEntry}
-      />
+        className="flex w-16 flex-shrink-0 flex-col items-center gap-1.5 text-center"
+      >
+        <StatusRingAvatar
+          label="My Status"
+          avatarUrl={myEntry?.authorAvatarUrl ?? currentUser?.avatarUrl ?? null}
+          initials={currentUser?.username?.charAt(0).toUpperCase() || "Me"}
+          totalCount={myEntry?.totalCount ?? 0}
+          viewedCount={0}
+          isEmptyMine={!myEntry}
+          showAddBadge={!myEntry}
+          size={62}
+        />
+        <span className="w-full truncate text-xs font-medium text-[#1f2733]">My Status</span>
+      </button>
 
       {isLoading
         ? Array.from({ length: 4 }).map((_, index) => <StatusStripSkeleton key={index} />)
         : otherEntries.map((entry) => (
-            <StatusStripItem
+            <button
               key={entry.authorId}
-              label={entry.authorName}
-              avatarUrl={entry.authorAvatarUrl}
-              ringState={entry.hasUnviewed ? "unviewed" : "viewed"}
+              type="button"
               onClick={() => onOpenStatus(entry)}
-            />
+              className="flex w-16 flex-shrink-0 flex-col items-center gap-1.5 text-center"
+            >
+              <StatusRingAvatar
+                label={entry.authorName}
+                avatarUrl={entry.authorAvatarUrl}
+                totalCount={entry.totalCount}
+                viewedCount={entry.viewedCount}
+                isPinned={entry.isPinnedAuthor}
+                size={62}
+              />
+              <span
+                className={`w-full truncate text-xs ${
+                  entry.hasUnviewed ? "font-medium text-[#1f2733]" : "font-normal text-[#8E857F]"
+                }`}
+              >
+                {entry.authorName}
+              </span>
+            </button>
           ))}
     </div>
-  );
-}
-
-type RingState = "unviewed" | "viewed" | "mine-empty" | "mine-posted";
-
-const RING_CLASSES: Record<RingState, string> = {
-  // Solid green ring — matches the Figma reference's unviewed-status state.
-  unviewed: "border-2 border-solid border-[#3aa757]",
-  // Dashed ring once every status from that author has been viewed.
-  viewed: "border-2 border-dashed border-[#3aa757]",
-  // No status posted yet — plain border, "+" badge invites posting.
-  "mine-empty": "border-2 border-solid border-[#e2e7ee]",
-  "mine-posted": "border-2 border-solid border-[#3aa757]",
-};
-
-function StatusStripItem({
-  label,
-  avatarUrl,
-  ringState,
-  onClick,
-  showAddBadge = false,
-}: {
-  label: string;
-  avatarUrl: string | null;
-  ringState: RingState;
-  onClick: () => void;
-  showAddBadge?: boolean;
-}) {
-  const initial = label.trim().charAt(0).toUpperCase() || "?";
-
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex w-16 flex-shrink-0 flex-col items-center gap-1.5 text-center"
-    >
-      <span className={`relative flex h-16 w-16 items-center justify-center rounded-full ${RING_CLASSES[ringState]}`}>
-        <span className="relative h-[58px] w-[58px] overflow-hidden rounded-full bg-[#f3f5f8]">
-          {avatarUrl ? (
-            <Image src={avatarUrl} alt={label} fill sizes="58px" className="object-cover" />
-          ) : (
-            <span className="flex h-full w-full items-center justify-center text-lg font-semibold text-[#7a8595]">
-              {initial}
-            </span>
-          )}
-        </span>
-
-        {showAddBadge ? (
-          <span className="absolute bottom-0 right-0 flex h-5 w-5 items-center justify-center rounded-full border-2 border-white bg-[#3aa757] text-xs font-bold text-white">
-            +
-          </span>
-        ) : null}
-      </span>
-
-      <span className="w-full truncate text-xs text-[#1f2733]">{label}</span>
-    </button>
   );
 }
 

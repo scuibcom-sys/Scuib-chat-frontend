@@ -133,3 +133,12 @@ button:not(:disabled) {
 button:disabled {
   cursor: not-allowed;
 }
+
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}

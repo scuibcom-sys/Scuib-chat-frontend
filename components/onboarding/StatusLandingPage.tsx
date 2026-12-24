@@ -4,14 +4,22 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import Link from "next/link";
 import { LogoIcon, EyeIcon } from "@/utils/icons";
-import { fetchStatusFeed, type ApiStatusRecord } from "@/utils/scuibStatusApi";
+import {
+  fetchStatusFeed,
+  groupStatusesByAuthor,
+  isStatusActive,
+  sortStatusFeedPinnedFirst,
+  type ApiStatusRecord,
+} from "@/utils/scuibStatusApi";
 import { DEFAULT_GROUP_ACCENT_CHOICES } from "@/utils/scuibApi";
 import { StatusCommentSheet } from "@/components/dashboard/status/StatusCommentSheet";
+import { StatusRingAvatar } from "@/components/dashboard/status/StatusRingAvatar";
+import { useStoryGestures } from "@/components/dashboard/status/useStoryGestures";
 import {
   Users,
   MessageCircle,
   User,
-  Play,
+  CircleDot,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -19,7 +27,7 @@ import {
   ExternalLink,
   FileText,
   Heart,
-  Send,
+  Share2,
   X,
 } from "lucide-react";
 
@@ -39,6 +47,15 @@ type LandingStatus = {
   time: string;
   hasUnseen: boolean;
   isLive: boolean;
+};
+
+type LandingAuthorGroup = {
+  authorId: string;
+  name: string;
+  avatarColor: string;
+  avatarInitials: string;
+  avatarUrl?: string | null;
+  statuses: LandingStatus[];
 };
 
 const AVATAR_PALETTE = ["#2D6A4F", "#ED7E1C", "#4F3422", "#736B66", "#926247", "#2B6BED"];
@@ -78,6 +95,32 @@ function toLandingStatus(record: ApiStatusRecord, index: number): LandingStatus 
     hasUnseen: !record.viewedByMe,
     isLive: true,
   };
+}
+
+function toAuthorGroups(records: ApiStatusRecord[]): LandingAuthorGroup[] {
+  const sorted = sortStatusFeedPinnedFirst(records);
+  const grouped = groupStatusesByAuthor(sorted);
+  const groups: LandingAuthorGroup[] = [];
+  let colorIndex = 0;
+
+  for (const [authorId, authorStatuses] of grouped.entries()) {
+    if (!authorStatuses.length) continue;
+    const latest = authorStatuses[authorStatuses.length - 1];
+    const mapped = authorStatuses.map((r) => toLandingStatus(r, colorIndex));
+    const first = mapped[0];
+
+    groups.push({
+      authorId,
+      name: latest.authorName ?? first.name,
+      avatarColor: first.avatarColor,
+      avatarInitials: first.avatarInitials,
+      avatarUrl: latest.authorAvatarUrl ?? null,
+      statuses: mapped,
+    });
+    colorIndex += 1;
+  }
+
+  return groups;
 }
 
 const MOCK_STATUSES: LandingStatus[] = [
@@ -167,32 +210,33 @@ const MOCK_STATUSES: LandingStatus[] = [
   },
 ];
 
+const MOCK_GROUPS: LandingAuthorGroup[] = MOCK_STATUSES.map((s) => ({
+  authorId: s.id,
+  name: s.name,
+  avatarColor: s.avatarColor,
+  avatarInitials: s.avatarInitials,
+  avatarUrl: s.avatarUrl ?? null,
+  statuses: [s],
+}));
+
 // ─── Avatar bubble ────────────────────────────────────────────────────────────
 
 function StoryAvatar({
-  status,
+  group,
   isActive,
+  viewedIds,
   onClick,
   size = "md",
 }: {
-  status: LandingStatus;
+  group: LandingAuthorGroup;
   isActive?: boolean;
+  viewedIds: Set<string>;
   onClick: () => void;
   size?: "sm" | "md";
 }) {
-  const sizes = {
-    sm: {
-      outer: "h-14 w-14",
-      inner: "h-12 w-12",
-      text: "text-xs",
-    },
-    md: {
-      outer: "h-16 w-16",
-      inner: "h-[3.5rem] w-[3.5rem]",
-      text: "text-sm",
-    },
-  };
-  const s = sizes[size];
+  const px = size === "sm" ? 56 : 64;
+  const viewedCount = group.statuses.filter((s) => viewedIds.has(s.id) || !s.hasUnseen).length;
+  const allViewed = viewedCount >= group.statuses.length;
 
   return (
     <button
@@ -200,25 +244,28 @@ function StoryAvatar({
       className="flex flex-col items-center gap-1.5 flex-shrink-0 group"
       type="button"
     >
-      <div
-        className={`${s.outer} rounded-full p-[2.5px] transition-transform group-hover:scale-105`}
-        style={{
-          background: status.hasUnseen
-            ? "conic-gradient(from 0deg, #ED7E1C, #4F3422, #926247, #ED7E1C)"
-            : isActive
-            ? "#4F3422"
-            : "rgba(79,52,34,0.2)",
-        }}
+      <StatusRingAvatar
+        label={group.name}
+        avatarUrl={group.avatarUrl ?? null}
+        initials={group.avatarInitials}
+        avatarBgColor={group.avatarColor}
+        totalCount={group.statuses.length}
+        viewedCount={viewedCount}
+        isSelected={isActive}
+        unviewedColor="#ED7E1C"
+        viewedColor="#C2BCB6"
+        size={px}
+      />
+      <span
+        className={`text-[11px] max-w-[3.75rem] truncate ${
+          isActive
+            ? "font-bold text-[#4F3422]"
+            : allViewed
+              ? "font-medium text-[#8E857F]"
+              : "font-semibold text-[#4F3422]"
+        }`}
       >
-        <div
-          className={`${s.inner} rounded-full flex items-center justify-center text-white font-bold ${s.text} border-2 border-white`}
-          style={{ backgroundColor: status.avatarColor }}
-        >
-          {status.avatarInitials}
-        </div>
-      </div>
-      <span className="text-[11px] font-semibold text-[#4F3422] max-w-[3.5rem] truncate">
-        {status.name}
+        {group.name}
       </span>
     </button>
   );
@@ -282,14 +329,11 @@ function StatusViewer({
   const [progress, setProgress] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
   const [showComments, setShowComments] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pausedAtRef = useRef<number>(0);
   const elapsedRef = useRef<number>(0);
   const DURATION = 6000;
-
-  // Hold-to-pause tracking
-  const isHoldingRef = useRef(false);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const startProgress = useCallback(() => {
     setProgress(0);
@@ -319,7 +363,6 @@ function StatusViewer({
     }
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current);
-      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status.id]);
@@ -348,41 +391,22 @@ function StatusViewer({
     }
   }, [showComments, handlePauseStart, handlePauseEnd]);
 
-  // Pointer down/up for tap zones (hold >= 200ms = pause only, tap < 200ms = navigate)
-  const handleZonePointerDown = useCallback(() => {
-    isHoldingRef.current = false;
-    handlePauseStart();
-    if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-    holdTimerRef.current = setTimeout(() => {
-      isHoldingRef.current = true;
-    }, 200);
-  }, [handlePauseStart]);
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    if (isPaused || showComments) videoEl.pause();
+    else videoEl.play().catch(() => {});
+  }, [isPaused, showComments, status.id]);
 
-  const handleZonePointerUp = useCallback(
-    (navigateAction?: () => void) => {
-      if (holdTimerRef.current) {
-        clearTimeout(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
-      const wasHold = isHoldingRef.current;
-      isHoldingRef.current = false;
-      handlePauseEnd();
-
-      if (!wasHold && navigateAction) {
-        navigateAction();
-      }
+  const storyGestureHandlers = useStoryGestures({
+    onPrev,
+    onNext,
+    onPauseChange: (paused) => {
+      if (paused) handlePauseStart();
+      else handlePauseEnd();
     },
-    [handlePauseEnd],
-  );
-
-  const handleZonePointerLeave = useCallback(() => {
-    if (holdTimerRef.current) {
-      clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
-    isHoldingRef.current = false;
-    handlePauseEnd();
-  }, [handlePauseEnd]);
+    disabled: showComments,
+  });
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-black select-none">
@@ -420,6 +444,7 @@ function StatusViewer({
       ) : status.type === "video" && status.imageUrl ? (
         <video
           key={status.id}
+          ref={videoRef}
           src={status.imageUrl}
           autoPlay
           playsInline
@@ -479,31 +504,11 @@ function StatusViewer({
         </button>
       )}
 
-      {/* Left tap zone: quick tap = prev, hold = pause */}
+      {/* Unified WhatsApp-style gesture layer: tap left/right, hold to pause, swipe left/right */}
       <div
-        className="absolute left-0 top-0 w-1/3 h-full z-10 cursor-pointer touch-none"
-        onPointerDown={handleZonePointerDown}
-        onPointerUp={() => handleZonePointerUp(hasPrev ? onPrev : undefined)}
-        onPointerLeave={handleZonePointerLeave}
-        onContextMenu={(e) => e.preventDefault()}
-      />
-
-      {/* Center zone: hold to pause */}
-      <div
-        className="absolute left-1/3 right-1/3 top-0 h-full z-10 cursor-pointer touch-none"
-        onPointerDown={handleZonePointerDown}
-        onPointerUp={() => handleZonePointerUp()}
-        onPointerLeave={handleZonePointerLeave}
-        onContextMenu={(e) => e.preventDefault()}
-      />
-
-      {/* Right tap zone: quick tap = next, hold = pause */}
-      <div
-        className="absolute right-0 top-0 w-1/3 h-full z-10 cursor-pointer touch-none"
-        onPointerDown={handleZonePointerDown}
-        onPointerUp={() => handleZonePointerUp(hasNext ? onNext : undefined)}
-        onPointerLeave={handleZonePointerLeave}
-        onContextMenu={(e) => e.preventDefault()}
+        aria-label="Status navigation"
+        {...storyGestureHandlers}
+        className="absolute inset-0 z-10 cursor-pointer touch-pan-y select-none"
       />
 
       {/* Pause indicator pill */}
@@ -543,7 +548,7 @@ function StatusViewer({
         ) : null}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5 rounded-full bg-black/45 backdrop-blur-sm px-3 py-1.5">
+            <div className="flex items-center gap-1.5 rounded-full border border-white/15 bg-black/45 px-3 py-1.5 backdrop-blur-md">
               <EyeIcon className="h-4 w-4 text-white" />
               <span className="text-white text-xs font-bold">{status.views}</span>
             </div>
@@ -552,38 +557,38 @@ function StatusViewer({
                 type="button"
                 onClick={() => setShowComments(true)}
                 onPointerDown={(e) => e.stopPropagation()}
-                className="flex items-center gap-1.5 rounded-full bg-black/50 backdrop-blur-sm px-3.5 py-1.5 text-white text-xs font-semibold hover:bg-black/70 transition-colors"
+                className="flex items-center gap-1.5 rounded-full border border-white/15 bg-black/45 px-3.5 py-1.5 text-white text-xs font-semibold backdrop-blur-md hover:bg-black/65 transition-colors"
               >
-                <MessageCircle className="h-4 w-4" />
+                <MessageCircle className="h-4 w-4" strokeWidth={2} />
                 <span>Comment</span>
               </button>
             ) : null}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             {status.isLive ? (
               <Link
                 href={`/status/${status.id}`}
                 onPointerDown={(e) => e.stopPropagation()}
-                className="text-white/85 hover:text-white transition-colors"
-                aria-label="Open status link"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md hover:bg-black/65 transition-colors"
+                aria-label="Share or open status link"
               >
-                <Send className="h-5 w-5" />
+                <Share2 className="h-4 w-4" strokeWidth={2} />
               </Link>
             ) : (
               <>
                 <Link
                   href="/signin"
-                  className="text-white/80 hover:text-white transition-colors"
+                  className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md hover:bg-black/65 transition-colors"
                   aria-label="Like"
                 >
-                  <Heart className="h-5 w-5" />
+                  <Heart className="h-4 w-4" strokeWidth={2} />
                 </Link>
                 <Link
                   href="/signin"
-                  className="text-white/80 hover:text-white transition-colors"
+                  className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-md hover:bg-black/65 transition-colors"
                   aria-label="Share"
                 >
-                  <Send className="h-5 w-5" />
+                  <Share2 className="h-4 w-4" strokeWidth={2} />
                 </Link>
               </>
             )}
@@ -613,10 +618,14 @@ function DesktopRail() {
       <div className="flex-1 flex flex-col items-center gap-5 mt-2">
         {/* Status – active (current page, no redirect) */}
         <div className="relative">
-          <button className="h-10 w-10 rounded-full bg-[#7B5138] flex items-center justify-center text-white cursor-default">
-            <Play className="h-4 w-4 fill-white" />
+          <button
+            type="button"
+            aria-label="Statuses"
+            className="h-10 w-10 rounded-full bg-[#7B5138] flex items-center justify-center text-white shadow-sm cursor-default"
+          >
+            <CircleDot className="h-5 w-5" strokeWidth={2.2} />
           </button>
-          <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full bg-[#ED7E1C] flex items-center justify-center text-[9px] font-bold text-white">
+          <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full bg-[#ED7E1C] flex items-center justify-center text-[9px] font-bold text-white shadow">
             7
           </span>
         </div>
@@ -637,13 +646,15 @@ function DesktopRail() {
 // ─── Desktop status list sidebar ───────────────────────────────────────────────
 
 function DesktopStatusList({
-  statuses,
-  activeId,
+  groups,
+  activeAuthorId,
+  viewedIds,
   onSelect,
 }: {
-  statuses: LandingStatus[];
-  activeId: string;
-  onSelect: (id: string) => void;
+  groups: LandingAuthorGroup[];
+  activeAuthorId: string;
+  viewedIds: Set<string>;
+  onSelect: (authorId: string) => void;
 }) {
   return (
     <div className="hidden md:flex flex-col w-[280px] flex-shrink-0 bg-[#FAF6F1] border-r border-[#4F3422]/10">
@@ -674,37 +685,52 @@ function DesktopStatusList({
 
       {/* Contact list */}
       <div className="flex-1 overflow-y-auto">
-        {statuses.map((s) => (
-          <button
-            key={s.id}
-            onClick={() => onSelect(s.id)}
-            className={`w-full flex items-center gap-3 px-4 py-3 transition-colors text-left ${
-              s.id === activeId ? "bg-[#4F3422]/[0.07]" : "hover:bg-[#4F3422]/[0.04]"
-            }`}
-          >
-            <div
-              className="h-12 w-12 rounded-full flex-shrink-0 flex items-center justify-center text-white text-sm font-bold"
-              style={{
-                backgroundColor: s.avatarColor,
-                outline: s.hasUnseen
-                  ? "2px solid #ED7E1C"
-                  : s.id === activeId
-                  ? "2px solid #4F3422"
-                  : "none",
-                outlineOffset: "2px",
-              }}
+        {groups.map((g) => {
+          const viewedCount = g.statuses.filter((s) => viewedIds.has(s.id) || !s.hasUnseen).length;
+          const allViewed = viewedCount >= g.statuses.length;
+          const isActive = g.authorId === activeAuthorId;
+          const latest = g.statuses[g.statuses.length - 1];
+          return (
+            <button
+              key={g.authorId}
+              type="button"
+              onClick={() => onSelect(g.authorId)}
+              className={`w-full flex items-center gap-3 px-4 py-3 transition-colors text-left ${
+                isActive ? "bg-[#4F3422]/[0.07]" : "hover:bg-[#4F3422]/[0.04]"
+              }`}
             >
-              {s.avatarInitials}
-            </div>
-            <div className="flex-1 min-w-0">
-              <p className="text-[#4F3422] text-sm font-bold truncate">{s.name}</p>
-              <p className="text-[#736B66] text-xs">{s.time}</p>
-            </div>
-            {s.id === activeId && (
-              <div className="h-2 w-2 rounded-full bg-[#ED7E1C] flex-shrink-0" />
-            )}
-          </button>
-        ))}
+              <StatusRingAvatar
+                label={g.name}
+                avatarUrl={g.avatarUrl ?? null}
+                initials={g.avatarInitials}
+                avatarBgColor={g.avatarColor}
+                totalCount={g.statuses.length}
+                viewedCount={viewedCount}
+                isSelected={isActive}
+                unviewedColor="#ED7E1C"
+                viewedColor="#C2BCB6"
+                size={50}
+              />
+              <div className="flex-1 min-w-0">
+                <p
+                  className={`text-sm truncate ${
+                    isActive
+                      ? "font-extrabold text-[#4F3422]"
+                      : allViewed
+                        ? "font-semibold text-[#8E857F]"
+                        : "font-bold text-[#4F3422]"
+                  }`}
+                >
+                  {g.name}
+                </p>
+                <p className="text-[#736B66] text-xs">{latest?.time ?? "Recently"}</p>
+              </div>
+              {isActive && (
+                <div className="h-2 w-2 rounded-full bg-[#ED7E1C] flex-shrink-0" />
+              )}
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -718,18 +744,26 @@ function MobileHeader({
   onToggleCollapse: () => void;
 }) {
   return (
-    <div className="md:hidden flex items-center gap-3 px-4 py-3 bg-[#FAF6F1] border-b border-[#4F3422]/10 flex-shrink-0">
-      <Link href="/signin" className="text-[#4F3422]/60 hover:text-[#4F3422] transition-colors">
-        <Users className="h-6 w-6" />
+    <div className="md:hidden flex items-center gap-2 px-4 py-2.5 bg-white/95 backdrop-blur-md border-b border-[#4F3422]/10 flex-shrink-0">
+      <Link
+        href="/signin"
+        aria-label="Cliques"
+        className="flex h-9 w-9 items-center justify-center rounded-full bg-[#F5EFEA] text-[#4F3422] hover:bg-[#EAE0D7] transition-colors"
+      >
+        <Users className="h-[18px] w-[18px]" strokeWidth={2} />
       </Link>
-      <Link href="/signin" className="ml-1 text-[#4F3422]/60 hover:text-[#4F3422] transition-colors">
-        <MessageCircle className="h-6 w-6" />
+      <Link
+        href="/signin"
+        aria-label="Messages"
+        className="flex h-9 w-9 items-center justify-center rounded-full bg-[#F5EFEA] text-[#4F3422] hover:bg-[#EAE0D7] transition-colors"
+      >
+        <MessageCircle className="h-[18px] w-[18px]" strokeWidth={2} />
       </Link>
       <div className="flex-1 flex justify-center">
         <button
           type="button"
           onClick={onToggleCollapse}
-          className="flex items-center gap-1 text-[#ED7E1C] text-[15px] font-extrabold active:opacity-80"
+          className="flex items-center gap-1 rounded-full px-3 py-1 text-[#ED7E1C] text-[15px] font-extrabold hover:bg-[#FFF5EC] active:opacity-80"
         >
           <span>Status</span>
         </button>
@@ -738,9 +772,9 @@ function MobileHeader({
         type="button"
         onClick={onToggleCollapse}
         aria-label="Collapse other statuses"
-        className="p-1 text-[#4F3422]/60 hover:text-[#4F3422] transition-colors active:scale-90"
+        className="flex h-9 w-9 items-center justify-center rounded-full bg-[#F5EFEA] text-[#4F3422] hover:bg-[#EAE0D7] transition-colors active:scale-90"
       >
-        <ChevronDown className="h-5 w-5" />
+        <ChevronDown className="h-[18px] w-[18px]" strokeWidth={2.2} />
       </button>
     </div>
   );
@@ -749,34 +783,37 @@ function MobileHeader({
 // ─── Mobile story strip ────────────────────────────────────────────────────────
 
 function MobileStoryStrip({
-  statuses,
-  activeId,
+  groups,
+  activeAuthorId,
+  viewedIds,
   onSelect,
 }: {
-  statuses: LandingStatus[];
-  activeId: string;
-  onSelect: (id: string) => void;
+  groups: LandingAuthorGroup[];
+  activeAuthorId: string;
+  viewedIds: Set<string>;
+  onSelect: (authorId: string) => void;
 }) {
   return (
-    <div className="md:hidden bg-[#FAF6F1] flex-shrink-0 border-b border-[#4F3422]/10 px-3 py-3">
-      <div className="flex gap-4 overflow-x-auto scrollbar-none">
+    <div className="md:hidden bg-white flex-shrink-0 border-b border-[#4F3422]/10 px-3 py-3">
+      <div className="flex gap-3.5 overflow-x-auto scrollbar-none">
         {/* My status – sign in to add */}
         <Link href="/signin" className="flex flex-col items-center gap-1.5 flex-shrink-0">
-          <div className="relative h-14 w-14 rounded-full bg-[#E8DED5] border-2 border-[#4F3422]/15 flex items-center justify-center">
-            <User className="h-5 w-5 text-[#4F3422]/40" />
-            <div className="absolute -bottom-0.5 -right-0.5 h-5 w-5 rounded-full bg-[#2D6A4F] border-2 border-white flex items-center justify-center">
+          <div className="relative h-14 w-14 rounded-full bg-[#F5EFEA] border-2 border-[#E0D8D1] flex items-center justify-center">
+            <User className="h-5 w-5 text-[#4F3422]/45" />
+            <div className="absolute -bottom-0.5 -right-0.5 h-5 w-5 rounded-full bg-[#3aa757] border-2 border-white flex items-center justify-center shadow-xs">
               <span className="text-white text-[10px] font-bold">+</span>
             </div>
           </div>
           <span className="text-[11px] font-semibold text-[#4F3422]">My Status</span>
         </Link>
 
-        {statuses.map((s) => (
+        {groups.map((g) => (
           <StoryAvatar
-            key={s.id}
-            status={s}
-            isActive={s.id === activeId}
-            onClick={() => onSelect(s.id)}
+            key={g.authorId}
+            group={g}
+            isActive={g.authorId === activeAuthorId}
+            viewedIds={viewedIds}
+            onClick={() => onSelect(g.authorId)}
             size="sm"
           />
         ))}
@@ -867,17 +904,35 @@ function MobileSignInCta() {
 // ─── Root component ────────────────────────────────────────────────────────────
 
 export function StatusLandingPage() {
-  const [statuses, setStatuses] = useState<LandingStatus[]>(MOCK_STATUSES);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [groups, setGroups] = useState<LandingAuthorGroup[]>(MOCK_GROUPS);
+  const [activeAuthorIndex, setActiveAuthorIndex] = useState(0);
+  const [activeStatusIndex, setActiveStatusIndex] = useState(0);
+  const [viewedIds, setViewedIds] = useState<Set<string>>(() => new Set([MOCK_STATUSES[0].id]));
   const [stripCollapsed, setStripCollapsed] = useState(false);
+
+  const markStatusViewed = useCallback((id: string) => {
+    setViewedIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     let active = true;
     fetchStatusFeed()
       .then((records) => {
-        if (!active || records.length === 0) return;
-        setStatuses(records.map((r, i) => toLandingStatus(r, i)));
-        setActiveIndex(0);
+        const activeRecords = records.filter((r) => isStatusActive(r));
+        if (!active || activeRecords.length === 0) return;
+        const grouped = toAuthorGroups(activeRecords);
+        if (grouped.length === 0) return;
+        setGroups(grouped);
+        setActiveAuthorIndex(0);
+        setActiveStatusIndex(0);
+        if (grouped[0]?.statuses[0]) {
+          markStatusViewed(grouped[0].statuses[0].id);
+        }
       })
       .catch(() => {
         // Keep fallback showcase statuses if public feed is unreachable
@@ -885,24 +940,71 @@ export function StatusLandingPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [markStatusViewed]);
 
-  const activeStatus = statuses[activeIndex] ?? statuses[0];
+  const currentGroup = groups[activeAuthorIndex] ?? groups[0];
+  const clampedStatusIndex = Math.min(
+    Math.max(activeStatusIndex, 0),
+    Math.max(currentGroup.statuses.length - 1, 0),
+  );
+  const activeStatus = currentGroup.statuses[clampedStatusIndex] ?? currentGroup.statuses[0];
+
+  const hasPrev = activeAuthorIndex > 0 || clampedStatusIndex > 0;
+  const hasNext =
+    activeAuthorIndex < groups.length - 1 ||
+    clampedStatusIndex < currentGroup.statuses.length - 1;
 
   const handleNext = useCallback(() => {
-    setActiveIndex((i) => Math.min(i + 1, statuses.length - 1));
-  }, [statuses.length]);
+    if (clampedStatusIndex + 1 < currentGroup.statuses.length) {
+      const nextStatusIdx = clampedStatusIndex + 1;
+      setActiveStatusIndex(nextStatusIdx);
+      markStatusViewed(currentGroup.statuses[nextStatusIdx].id);
+      return;
+    }
+
+    if (activeAuthorIndex + 1 < groups.length) {
+      const nextAuthorIdx = activeAuthorIndex + 1;
+      setActiveAuthorIndex(nextAuthorIdx);
+      setActiveStatusIndex(0);
+      const nextStatus = groups[nextAuthorIdx]?.statuses[0];
+      if (nextStatus) markStatusViewed(nextStatus.id);
+    }
+  }, [clampedStatusIndex, currentGroup.statuses, activeAuthorIndex, groups, markStatusViewed]);
 
   const handlePrev = useCallback(() => {
-    setActiveIndex((i) => Math.max(i - 1, 0));
-  }, []);
+    if (clampedStatusIndex > 0) {
+      const prevStatusIdx = clampedStatusIndex - 1;
+      setActiveStatusIndex(prevStatusIdx);
+      markStatusViewed(currentGroup.statuses[prevStatusIdx].id);
+      return;
+    }
 
-  const handleSelect = useCallback(
-    (id: string) => {
-      const idx = statuses.findIndex((s) => s.id === id);
-      if (idx !== -1) setActiveIndex(idx);
+    if (activeAuthorIndex > 0) {
+      const prevAuthorIdx = activeAuthorIndex - 1;
+      const prevGroup = groups[prevAuthorIdx];
+      const prevStatusIdx = Math.max(0, prevGroup.statuses.length - 1);
+      setActiveAuthorIndex(prevAuthorIdx);
+      setActiveStatusIndex(prevStatusIdx);
+      const prevStatus = prevGroup.statuses[prevStatusIdx];
+      if (prevStatus) markStatusViewed(prevStatus.id);
+    }
+  }, [clampedStatusIndex, currentGroup.statuses, activeAuthorIndex, groups, markStatusViewed]);
+
+  const handleSelectAuthor = useCallback(
+    (authorId: string) => {
+      const idx = groups.findIndex((g) => g.authorId === authorId);
+      if (idx === -1) return;
+      const group = groups[idx];
+      const firstUnviewedIdx = group.statuses.findIndex(
+        (s) => s.hasUnseen && !viewedIds.has(s.id),
+      );
+      const targetIdx = firstUnviewedIdx >= 0 ? firstUnviewedIdx : 0;
+      setActiveAuthorIndex(idx);
+      setActiveStatusIndex(targetIdx);
+      const targetStatus = group.statuses[targetIdx];
+      if (targetStatus) markStatusViewed(targetStatus.id);
     },
-    [statuses],
+    [groups, viewedIds, markStatusViewed],
   );
 
   return (
@@ -916,9 +1018,10 @@ export function StatusLandingPage() {
 
         {/* Desktop story list */}
         <DesktopStatusList
-          statuses={statuses}
-          activeId={activeStatus.id}
-          onSelect={handleSelect}
+          groups={groups}
+          activeAuthorId={currentGroup.authorId}
+          viewedIds={viewedIds}
+          onSelect={handleSelectAuthor}
         />
 
         {/* Main content column */}
@@ -936,9 +1039,10 @@ export function StatusLandingPage() {
               >
                 <MobileHeader onToggleCollapse={() => setStripCollapsed(true)} />
                 <MobileStoryStrip
-                  statuses={statuses}
-                  activeId={activeStatus.id}
-                  onSelect={handleSelect}
+                  groups={groups}
+                  activeAuthorId={currentGroup.authorId}
+                  viewedIds={viewedIds}
+                  onSelect={handleSelectAuthor}
                 />
               </motion.div>
             )}
@@ -948,12 +1052,12 @@ export function StatusLandingPage() {
           <div className="relative flex-1 min-h-0">
             <StatusViewer
               status={activeStatus}
-              totalCount={statuses.length}
-              statusIndex={activeIndex}
+              totalCount={currentGroup.statuses.length}
+              statusIndex={clampedStatusIndex}
               onNext={handleNext}
               onPrev={handlePrev}
-              hasPrev={activeIndex > 0}
-              hasNext={activeIndex < statuses.length - 1}
+              hasPrev={hasPrev}
+              hasNext={hasNext}
               isCollapsed={stripCollapsed}
               onToggleCollapse={() => setStripCollapsed((v) => !v)}
             />

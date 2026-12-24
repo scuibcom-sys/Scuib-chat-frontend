@@ -14,6 +14,7 @@ import {
   type ApiStatusViewerRecord,
 } from "@/utils/scuibStatusApi";
 import { StatusCommentSheet } from "./StatusCommentSheet";
+import { useStoryGestures } from "./useStoryGestures";
 
 const TEXT_STATUS_DURATION_MS = 6000;
 const IMAGE_STATUS_DURATION_MS = 5000;
@@ -50,6 +51,7 @@ export function StatusViewer({
   const [isPaused, setIsPaused] = useState(false);
   const [showViewers, setShowViewers] = useState(false);
   const [showComments, setShowComments] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const activeStatus = statuses[activeIndex] ?? null;
   const isOwnStatus = Boolean(
@@ -83,6 +85,13 @@ export function StatusViewer({
   const goToPrevious = useCallback(() => {
     setActiveIndex((index) => Math.max(index - 1, 0));
   }, []);
+
+  const storyGestureHandlers = useStoryGestures({
+    onPrev: goToPrevious,
+    onNext: goToNext,
+    onPauseChange: setIsPaused,
+    disabled: showViewers || showComments,
+  });
 
   // Record a view exactly once per status shown, not on every re-render.
   const recordedStatusIdsRef = useRef<Set<string>>(new Set());
@@ -122,6 +131,7 @@ export function StatusViewer({
                 <div className="h-full w-full bg-white" />
               ) : index === activeIndex ? (
                 <StatusProgressFill
+                  key={status.id}
                   status={status}
                   isPaused={isPaused}
                   isSuspended={showViewers || showComments}
@@ -154,7 +164,14 @@ export function StatusViewer({
               <button
                 type="button"
                 onClick={() =>
-                  void handleDelete(activeStatus, tokens, handleAuthRefresh, onStatusDeleted, onClose)
+                  void handleDelete(
+                    activeStatus,
+                    tokens,
+                    handleAuthRefresh,
+                    onStatusDeleted,
+                    onClose,
+                    setDeleteError,
+                  )
                 }
                 aria-label="Delete status"
                 className="rounded-full p-1.5 text-white/90 hover:bg-white/10"
@@ -173,26 +190,21 @@ export function StatusViewer({
           </div>
         </div>
 
-        <button
-          type="button"
-          aria-label="Previous status"
-          onClick={goToPrevious}
-          onPointerDown={() => setIsPaused(true)}
-          onPointerUp={() => setIsPaused(false)}
-          className="absolute bottom-0 left-0 top-0 z-[5] w-1/3 cursor-default"
-        />
-        <button
-          type="button"
-          aria-label="Next status"
-          onClick={goToNext}
-          onPointerDown={() => setIsPaused(true)}
-          onPointerUp={() => setIsPaused(false)}
-          className="absolute bottom-0 right-0 top-0 z-[5] w-1/3 cursor-default"
+        <div
+          aria-label="Status navigation"
+          {...storyGestureHandlers}
+          className="absolute inset-0 z-[5] cursor-pointer touch-pan-y select-none"
         />
 
         <StatusContentView status={activeStatus} isPaused={isPaused} onVideoEnded={goToNext} />
 
-        {/* Bottom action bar — viewers button (owner) + comments button (all) */}
+        {deleteError ? (
+          <div className="absolute left-4 right-4 top-20 z-20 rounded-xl bg-red-600/95 px-3 py-2 text-center text-xs font-medium text-white shadow">
+            {deleteError}
+          </div>
+        ) : null}
+
+        {/* Bottom action bar — view count (all users, interactive for owner) + comments button */}
         <div className="absolute bottom-5 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2">
           {isOwnStatus ? (
             <button
@@ -203,7 +215,12 @@ export function StatusViewer({
               <Eye size={16} />
               {activeStatus.viewCount} {activeStatus.viewCount === 1 ? "view" : "views"}
             </button>
-          ) : null}
+          ) : (
+            <div className="flex items-center gap-1.5 rounded-full bg-black/40 px-4 py-2 text-sm font-medium text-white">
+              <Eye size={16} />
+              {activeStatus.viewCount}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => { setShowViewers(false); setShowComments(true); }}
@@ -242,15 +259,14 @@ async function handleDelete(
   onAuthRefresh: (tokens: AuthTokens) => void,
   onStatusDeleted: ((statusId: string) => void) | undefined,
   onClose: () => void,
+  onError?: (message: string) => void,
 ) {
   try {
     await deleteStatus(status.id, tokens, onAuthRefresh);
     onStatusDeleted?.(status.id);
     onClose();
   } catch (error) {
-    // Surfaced via the calling component's own state in a future pass —
-    // for now this fails safely without crashing the viewer.
-    console.error(error instanceof ApiError ? error.message : "Failed to delete status.");
+    onError?.(error instanceof ApiError ? error.message : "Failed to delete status.");
   }
 }
 
