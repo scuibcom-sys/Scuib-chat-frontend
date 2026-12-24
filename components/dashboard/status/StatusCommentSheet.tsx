@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronLeft, Mail, MessageCircle, Send, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, Mail, MessageCircle, Send, Trash2, X } from "lucide-react";
 import Link from "next/link";
 
 import { useAuthStore } from "@/store/authStore";
@@ -64,6 +64,10 @@ export function StatusCommentSheet({
   const [replies, setReplies] = useState<ApiStatusReplyRecord[]>([]);
   const [repliesLoading, setRepliesLoading] = useState(false);
   const [repliesError, setRepliesError] = useState<string | null>(null);
+  const [replyCountsByCommentId, setReplyCountsByCommentId] = useState<Record<number, number>>({});
+  const [repliesCacheByCommentId, setRepliesCacheByCommentId] = useState<
+    Record<number, ApiStatusReplyRecord[]>
+  >({});
 
   // -- Guest email & notification reply token state --
   const [guestEmail, setGuestEmail] = useState(() =>
@@ -92,6 +96,40 @@ export function StatusCommentSheet({
     try {
       const fetched = await fetchStatusComments(statusId, tokens, onAuthRefresh);
       setComments(fetched);
+
+      const initialCounts: Record<number, number> = {};
+      const commentsMissingCount: ApiStatusCommentRecord[] = [];
+      for (const comment of fetched) {
+        if (comment.replyCount !== null) {
+          initialCounts[comment.id] = comment.replyCount;
+        } else {
+          commentsMissingCount.push(comment);
+        }
+      }
+      if (Object.keys(initialCounts).length > 0) {
+        setReplyCountsByCommentId((prev) => ({ ...prev, ...initialCounts }));
+      }
+
+      if (commentsMissingCount.length > 0) {
+        const replyResults = await Promise.allSettled(
+          commentsMissingCount.map(async (comment) => ({
+            commentId: comment.id,
+            items: await fetchCommentReplies(comment.id, tokens, onAuthRefresh),
+          })),
+        );
+        const discoveredCounts: Record<number, number> = {};
+        const discoveredCache: Record<number, ApiStatusReplyRecord[]> = {};
+        for (const result of replyResults) {
+          if (result.status === "fulfilled") {
+            discoveredCounts[result.value.commentId] = result.value.items.length;
+            discoveredCache[result.value.commentId] = result.value.items;
+          }
+        }
+        if (Object.keys(discoveredCounts).length > 0) {
+          setReplyCountsByCommentId((prev) => ({ ...prev, ...discoveredCounts }));
+          setRepliesCacheByCommentId((prev) => ({ ...prev, ...discoveredCache }));
+        }
+      }
     } catch (error) {
       setCommentsError(
         error instanceof ApiError ? error.message : "Couldn't load comments right now.",
@@ -111,9 +149,11 @@ export function StatusCommentSheet({
 
   const openReplies = useCallback(
     async (comment: ApiStatusCommentRecord) => {
+      const cachedReplies = repliesCacheByCommentId[comment.id];
       setActiveComment(comment);
       setView("replies");
-      setRepliesLoading(true);
+      setReplies(cachedReplies ?? []);
+      setRepliesLoading(!cachedReplies);
       setRepliesError(null);
       setInputText("");
       setSubmitError(null);
@@ -121,15 +161,19 @@ export function StatusCommentSheet({
       try {
         const fetched = await fetchCommentReplies(comment.id, tokens, onAuthRefresh);
         setReplies(fetched);
+        setRepliesCacheByCommentId((prev) => ({ ...prev, [comment.id]: fetched }));
+        setReplyCountsByCommentId((prev) => ({ ...prev, [comment.id]: fetched.length }));
       } catch (error) {
-        setRepliesError(
-          error instanceof ApiError ? error.message : "Couldn't load replies right now.",
-        );
+        if (!cachedReplies) {
+          setRepliesError(
+            error instanceof ApiError ? error.message : "Couldn't load replies right now.",
+          );
+        }
       } finally {
         setRepliesLoading(false);
       }
     },
-    [tokens, onAuthRefresh],
+    [repliesCacheByCommentId, tokens, onAuthRefresh],
   );
 
   // Scroll to highlighted comment and auto-open reply box when deep-linked with token
@@ -228,6 +272,8 @@ export function StatusCommentSheet({
         setInputText("");
         const fetched = await fetchCommentReplies(activeComment.id, tokens, onAuthRefresh);
         setReplies(fetched);
+        setRepliesCacheByCommentId((prev) => ({ ...prev, [activeComment.id]: fetched }));
+        setReplyCountsByCommentId((prev) => ({ ...prev, [activeComment.id]: fetched.length }));
       }
       if (listRef.current) {
         listRef.current.scrollTop = listRef.current.scrollHeight;
@@ -306,7 +352,12 @@ export function StatusCommentSheet({
       if (!activeComment || !tokens) return;
       try {
         await deleteCommentReply(activeComment.id, reply.id, tokens, onAuthRefresh);
-        setReplies((prev) => prev.filter((r) => r.id !== reply.id));
+        setReplies((prev) => {
+          const updated = prev.filter((r) => r.id !== reply.id);
+          setRepliesCacheByCommentId((cache) => ({ ...cache, [activeComment.id]: updated }));
+          setReplyCountsByCommentId((counts) => ({ ...counts, [activeComment.id]: updated.length }));
+          return updated;
+        });
       } catch (error) {
         setSubmitError(
           error instanceof ApiError ? error.message : "Couldn't delete reply.",
@@ -323,10 +374,13 @@ export function StatusCommentSheet({
   const placeholder = view === "comments" ? "Write a comment\u2026" : "Write a reply\u2026";
   const containerClass = embedded
     ? "flex h-full w-full flex-col bg-white"
-    : "absolute inset-x-0 bottom-0 z-30 flex max-h-[75%] flex-col rounded-t-2xl bg-white shadow-2xl";
+    : "absolute inset-x-0 bottom-0 z-30 flex max-h-[75%] flex-col rounded-t-3xl bg-white shadow-2xl";
 
   return (
     <div className={containerClass} onPointerDown={(e) => e.stopPropagation()}>
+      {!embedded ? (
+        <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-[#DFD7D0]" />
+      ) : null}
       {/* Header */}
       <div className="flex items-center justify-between border-b border-[#e7ebf1] px-4 py-3">
         <div className="flex items-center gap-2">
@@ -376,6 +430,7 @@ export function StatusCommentSheet({
         {view === "comments" ? (
           <CommentList
             comments={comments}
+            replyCountsByCommentId={replyCountsByCommentId}
             isLoading={commentsLoading}
             loadError={commentsError}
             currentUserId={currentUser?.id ?? null}
@@ -469,6 +524,7 @@ export function StatusCommentSheet({
 
 function CommentList({
   comments,
+  replyCountsByCommentId,
   isLoading,
   loadError,
   currentUserId,
@@ -479,6 +535,7 @@ function CommentList({
   onDelete,
 }: {
   comments: ApiStatusCommentRecord[];
+  replyCountsByCommentId: Record<number, number>;
   isLoading: boolean;
   loadError: string | null;
   currentUserId: string | null;
@@ -519,6 +576,8 @@ function CommentList({
     <ul className="flex flex-col gap-3">
       {comments.map((comment) => {
         const isHighlighted = highlightedCommentId === comment.id;
+        const replyCount = comment.replyCount ?? replyCountsByCommentId[comment.id] ?? 0;
+
         return (
           <li
             key={comment.id}
@@ -555,13 +614,28 @@ function CommentList({
                 </button>
               ) : null}
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenReplies(comment)}
-              className="ml-10 text-left text-xs font-medium text-[#3aa757]"
-            >
-              Reply
-            </button>
+            <div className="ml-10 flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => onOpenReplies(comment)}
+                className="text-left text-xs font-medium text-[#3aa757] hover:underline"
+              >
+                Reply
+              </button>
+              {replyCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenReplies(comment)}
+                  className="flex items-center gap-1.5 text-xs font-semibold text-[#4F3422] hover:text-[#3aa757]"
+                >
+                  <span className="h-px w-4 bg-[#D4CBC4]" />
+                  <span>
+                    View {replyCount} {replyCount === 1 ? "reply" : "replies"}
+                  </span>
+                  <ChevronDown size={13} />
+                </button>
+              ) : null}
+            </div>
           </li>
         );
       })}

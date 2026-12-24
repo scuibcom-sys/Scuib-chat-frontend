@@ -68,6 +68,7 @@ export function ProfileDisplayView() {
     hydrateProfile,
   } = useProfileSetupStore();
   const [groups, setGroups] = useState<ApiGroupRecord[]>([]);
+  const [isGroupsLoading, setIsGroupsLoading] = useState(true);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [isUpdatingAvatar, setIsUpdatingAvatar] = useState(false);
   const [avatarActionError, setAvatarActionError] = useState<string | null>(null);
@@ -96,9 +97,14 @@ export function ProfileDisplayView() {
   }, [hasHydratedAuthStore, isAuthenticated, router]);
 
   useEffect(() => {
-    if (!hasHydratedAuthStore || !accessToken) return;
+    if (!hasHydratedAuthStore) return;
+    if (!accessToken) {
+      setIsGroupsLoading(false);
+      return;
+    }
 
     let isActive = true;
+    setIsGroupsLoading(true);
 
     const loadGroups = async () => {
       try {
@@ -119,6 +125,10 @@ export function ProfileDisplayView() {
       } catch {
         if (!isActive) return;
         setGroups([]);
+      } finally {
+        if (isActive) {
+          setIsGroupsLoading(false);
+        }
       }
     };
 
@@ -503,11 +513,28 @@ export function ProfileDisplayView() {
                 </p>
               </div>
               <span className="text-[44px] font-extrabold tracking-[-0.04em] text-[#8D613E]">
-                {dashboardGroups.length}
+                {isGroupsLoading ? "…" : dashboardGroups.length}
               </span>
             </div>
 
-            {dashboardGroups.length === 0 ? (
+            {isGroupsLoading ? (
+              <div className="overflow-hidden rounded-[20px] border border-[#E7DDD4] bg-white">
+                {Array.from({ length: 3 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className={`flex items-center gap-4 px-5 py-4 animate-pulse ${
+                      idx > 0 ? "border-t border-[#E7DDD4]" : ""
+                    }`}
+                  >
+                    <div className="h-16 w-16 shrink-0 rounded-full bg-[#EFE7E0]" />
+                    <div className="flex-1 space-y-2.5">
+                      <div className="h-4 w-36 rounded-full bg-[#EFE7E0]" />
+                      <div className="h-3 w-24 rounded-full bg-[#F5EFEA]" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : dashboardGroups.length === 0 ? (
               <div className="rounded-[20px] border border-[#E7DDD4] bg-white px-5 py-8 text-[16px] leading-7 text-[#6F635C]">
                 You have not joined any cliques yet.
               </div>

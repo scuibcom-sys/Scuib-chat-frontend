@@ -603,11 +603,16 @@ function normalizeConversation(rawConversation: unknown): ApiConversationRecord 
     buildDisplayName(participantRecord) ??
     readString(participantRecord, ["email"]);
   const groupRecord = getNestedRecord(rawConversation, ["group", "community", "clique"]);
-  const preview =
+  const rawPreview =
     readString(lastMessageRecord, ["content", "text", "message", "body"]) ??
     readString(rawConversation, ["preview", "snippet", "last_message_preview"]) ??
     (conversationType?.trim().toLowerCase() === "group" ? description : null) ??
     "No messages yet.";
+  const parsedPreview = parseReplyMetadata(rawPreview).text.trim();
+  const preview =
+    parsedPreview === FILE_ONLY_MESSAGE_PLACEHOLDER
+      ? "Attachment"
+      : parsedPreview || (rawPreview !== parsedPreview ? "Replied to a message" : "No messages yet.");
 
   return {
     id,

@@ -72,6 +72,33 @@ const STATUS_COLLECTION_PATH = "/api/statuses/";
 const STATUS_OWN_PATH = "/api/statuses/me/";
 const STATUS_PINS_PATH = "/api/statuses/pins/";
 const STATUS_MEDIA_SIGNATURE_PATH = "/api/statuses/media/signature/";
+const STATUS_BG_CACHE_KEY = "scuib_status_bg_colors";
+
+function readCachedStatusBgColor(statusId: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(STATUS_BG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    const color = parsed?.[statusId];
+    return typeof color === "string" && color.trim() ? color : null;
+  } catch {
+    return null;
+  }
+}
+
+function cacheStatusBgColor(statusId: string, color: string | null | undefined) {
+  if (typeof window === "undefined" || !statusId || !color) return;
+  try {
+    const raw = window.localStorage.getItem(STATUS_BG_CACHE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    const entries = Object.entries(parsed).slice(-99);
+    const next = Object.fromEntries([...entries, [statusId, color]]);
+    window.localStorage.setItem(STATUS_BG_CACHE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function statusDetailPath(statusId: string) {
   return `/api/statuses/${statusId}/`;
@@ -223,7 +250,9 @@ function normalizeStatus(rawStatus: unknown): ApiStatusRecord | null {
     mediaUrl: readMediaUrl(rawStatus, ["media_url", "mediaUrl", "url", "file_url", "fileUrl"]),
     mimeType: readString(rawStatus, ["mime_type", "mimeType"]),
     textContent: readString(rawStatus, ["text", "text_content", "textContent", "caption", "content"]),
-    backgroundColor: readString(rawStatus, ["background_color", "backgroundColor", "bg_color", "bgColor"]),
+    backgroundColor:
+      readString(rawStatus, ["background_color", "backgroundColor", "bg_color", "bgColor"]) ??
+      readCachedStatusBgColor(id),
     createdAt: readString(rawStatus, ["created_at", "createdAt"]),
     expiresAt: readString(rawStatus, ["expires_at", "expiresAt"]),
     viewCount: readNumber(rawStatus, ["view_count", "viewCount", "views"]) ?? 0,
@@ -236,15 +265,30 @@ function normalizeStatus(rawStatus: unknown): ApiStatusRecord | null {
 function normalizeStatusPin(rawPin: unknown): ApiStatusPinRecord | null {
   if (!isRecord(rawPin)) return null;
 
-  const userId = readString(rawPin, ["user_id", "userId", "id", "pk"]);
+  const userRecord = isRecord(rawPin.user)
+    ? rawPin.user
+    : isRecord(rawPin.pinned_user)
+      ? rawPin.pinned_user
+      : null;
+
+  const userId =
+    readString(rawPin, ["user_id", "userId", "pinned_user_id", "pinnedUserId"]) ??
+    (userRecord ? readString(userRecord, ["id", "user_id", "userId", "pk"]) : null) ??
+    readString(rawPin, ["id", "pk"]);
   if (!userId) return null;
 
-  const userRecord = isRecord(rawPin.user) ? rawPin.user : rawPin;
+  const profileSource = userRecord ?? rawPin;
 
   return {
     userId,
-    name: buildDisplayName(userRecord),
-    avatarUrl: readMediaUrl(userRecord, ["avatar_url", "avatarUrl", "avatar", "profile_picture", "profilePicture"]),
+    name: buildDisplayName(profileSource),
+    avatarUrl: readMediaUrl(profileSource, [
+      "avatar_url",
+      "avatarUrl",
+      "avatar",
+      "profile_picture",
+      "profilePicture",
+    ]),
   };
 }
 
@@ -334,12 +378,21 @@ export async function createTextStatus(
     },
   });
 
-  const created = normalizeStatus(payload);
+  const candidate = getNestedRecord(payload, ["status", "data", "result"]) ?? payload;
+  const created = normalizeStatus(candidate);
   if (!created) {
     throw new ApiError("Unable to read the created status from the API response.", 500, payload);
   }
 
-  return created;
+  const resolvedColor = created.backgroundColor ?? input.backgroundColor ?? null;
+  if (resolvedColor) {
+    cacheStatusBgColor(created.id, resolvedColor);
+  }
+
+  return {
+    ...created,
+    backgroundColor: resolvedColor,
+  };
 }
 
 /**
@@ -629,11 +682,13 @@ export async function pinStatusContact(
     );
   }
 
+  const pinnedUserId = /^\d+$/.test(userId.trim()) ? Number(userId.trim()) : userId.trim();
+
   await authenticatedApiRequest<unknown>(STATUS_PINS_PATH, {
     method: "POST",
     auth: tokens,
     onAuthRefresh,
-    body: { user_id: userId },
+    body: { pinned_user_id: pinnedUserId },
   });
 }
 
@@ -648,6 +703,45 @@ export async function unpinStatusContact(
     auth: tokens,
     onAuthRefresh,
   });
+}
+
+/**
+ * Client-side guard matching the 24-hour automatic expiry rule
+ * (`Status.save() + expires_at`). Returns false if `isExpired` is set or
+ * `expiresAt` is in the past.
+ */
+export function isStatusActive(status: ApiStatusRecord, nowMs = Date.now()): boolean {
+  if (status.isExpired) return false;
+  if (!status.expiresAt) return true;
+  const expiresMs = new Date(status.expiresAt).getTime();
+  return Number.isNaN(expiresMs) || expiresMs > nowMs;
+}
+
+/**
+ * Merges `GET /api/statuses/me/` with `GET /api/statuses/` and removes any
+ * expired items. Prefers records from `ownStatuses` when IDs overlap so the
+ * owner's live view counts are always preserved.
+ */
+export function mergeStatusesWithOwn(
+  feed: ApiStatusRecord[],
+  ownStatuses: ApiStatusRecord[],
+): ApiStatusRecord[] {
+  const byId = new Map<string, ApiStatusRecord>();
+
+  for (const status of feed) {
+    if (isStatusActive(status)) {
+      byId.set(status.id, status);
+    }
+  }
+
+  for (const ownStatus of ownStatuses) {
+    if (isStatusActive(ownStatus)) {
+      const existing = byId.get(ownStatus.id);
+      byId.set(ownStatus.id, existing ? { ...existing, ...ownStatus } : ownStatus);
+    }
+  }
+
+  return Array.from(byId.values());
 }
 
 /**
@@ -697,6 +791,7 @@ export type ApiStatusCommentRecord = {
   displayName: string;
   email: string | null;
   isGuest: boolean;
+  replyCount: number | null;
 };
 
 export type ApiStatusReplyRecord = {
@@ -730,6 +825,21 @@ function normalizeComment(raw: unknown, fallbackStatusId?: string): ApiStatusCom
     email ??
     (userId ? `User ${userId}` : "Guest");
 
+  const explicitReplyCount = readNumber(raw, [
+    "reply_count",
+    "replies_count",
+    "replyCount",
+    "repliesCount",
+    "num_replies",
+    "numReplies",
+  ]);
+  const replyCount =
+    explicitReplyCount !== null
+      ? explicitReplyCount
+      : Array.isArray(raw.replies)
+        ? raw.replies.length
+        : null;
+
   return {
     id,
     userId,
@@ -739,6 +849,7 @@ function normalizeComment(raw: unknown, fallbackStatusId?: string): ApiStatusCom
     displayName,
     email,
     isGuest: readBoolean(raw, ["is_guest", "isGuest"]) ?? false,
+    replyCount,
   };
 }
 
